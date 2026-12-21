@@ -1,7 +1,6 @@
 use futures::channel::{mpsc, oneshot};
 use futures::{future, StreamExt};
 use libsignal_service::configuration::SignalServers;
-use libsignal_service::master_key::MasterKey;
 use libsignal_service::prelude::PushService;
 use libsignal_service::protocol::IdentityKeyPair;
 use libsignal_service::provisioning::{
@@ -17,7 +16,7 @@ use url::Url;
 
 use crate::manager::registered::RegistrationData;
 use crate::model::settings::Settings;
-use crate::store::Store;
+use crate::store::{master_key_from_account_entropy_pool, Store};
 use crate::{Error, Manager};
 
 use super::Registered;
@@ -160,9 +159,7 @@ impl<S: Store> Manager<S, Linking> {
                     .store_master_key(
                         account_entropy_pool
                             .as_ref()
-                            .and_then(|aep| {
-                                MasterKey::from_slice(aep.derive_svr_key().as_slice()).ok()
-                            })
+                            .map(master_key_from_account_entropy_pool)
                             .as_ref(),
                     )
                     .await?;

@@ -337,4 +337,50 @@ mod tests {
         assert!(clone.db.is_closed());
         Ok(())
     }
+
+    const AEP: &str = "dtjs858asj6tv0jzsqrsmj0ubp335pisj98e9ssnss8myoc08drhtcktyawvx45l";
+
+    #[tokio::test]
+    async fn master_key_is_derived_from_the_account_entropy_pool_and_stored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let aep = AccountEntropyPool::from_str(AEP)?;
+        store.store_account_entropy_pool(Some(&aep)).await?;
+        assert_eq!(store.fetch_master_key().await?, None);
+
+        let expected = MasterKey {
+            inner: aep.derive_svr_key(),
+        };
+        assert_eq!(store.fetch_or_derive_master_key().await?, Some(expected));
+        assert_eq!(
+            store.fetch_master_key().await?,
+            Some(MasterKey {
+                inner: aep.derive_svr_key(),
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stored_master_key_wins_over_the_account_entropy_pool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let aep = AccountEntropyPool::from_str(AEP)?;
+        store.store_account_entropy_pool(Some(&aep)).await?;
+        let stored = MasterKey { inner: [7; 32] };
+        store.store_master_key(Some(&stored)).await?;
+
+        assert_eq!(store.fetch_or_derive_master_key().await?, Some(stored));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_master_key_without_an_account_entropy_pool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+
+        assert_eq!(store.fetch_or_derive_master_key().await?, None);
+        assert_eq!(store.fetch_master_key().await?, None);
+        Ok(())
+    }
 }

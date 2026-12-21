@@ -68,7 +68,10 @@ use crate::model::previews;
 use crate::model::settings::Settings;
 use crate::model::stories::Story;
 use crate::serde::serde_profile_key;
-use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
+use crate::store::{
+    master_key_from_account_entropy_pool, ContentsStore, Sticker, StickerPack, StickerPackManifest,
+    Store, Thread,
+};
 use crate::{model::groups::Group, AvatarBytes, Error, Manager};
 use libsignal_service::master_key::StorageServiceKey;
 use libsignal_service::proto::{manifest_record, storage_record};
@@ -1013,6 +1016,18 @@ impl<S: Store> Manager<S, Registered> {
                                                         .await
                                                     {
                                                         error!(%error, "failed to store account entropy pool");
+                                                    }
+                                                    if let Err(error) = state
+                                                        .manager
+                                                        .store
+                                                        .store_master_key(Some(
+                                                            &master_key_from_account_entropy_pool(
+                                                                &aep,
+                                                            ),
+                                                        ))
+                                                        .await
+                                                    {
+                                                        error!(%error, "failed to store master key");
                                                     }
                                                 }
                                                 Some(Err(error)) => {
@@ -2215,7 +2230,7 @@ async fn sync_from_storage_service<S: Store>(
     const READ_CHUNK: usize = 100;
 
     let master_key = store
-        .fetch_master_key()
+        .fetch_or_derive_master_key()
         .await?
         .ok_or(Error::MissingKeyError("master_key".into()))?;
     let storage_key = StorageServiceKey::from_master_key(&master_key);
