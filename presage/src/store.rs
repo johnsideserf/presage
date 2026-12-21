@@ -296,7 +296,7 @@ pub trait ContentsStore: Send + Sync {
         uuid: Uuid,
         key: ProfileKey,
         profile: Profile,
-    ) -> impl Future<Output = Result<(), Self::ContentsStoreError>>;
+    ) -> impl Future<Output = Result<(), Self::ContentsStoreError>> + Send;
 
     /// Retrieve a profile by [Uuid] and [ProfileKey].
     fn profile(
