@@ -150,6 +150,31 @@ pub trait StateStore {
         &self,
         aep: Option<&AccountEntropyPool>,
     ) -> impl Future<Output = Result<(), Self::StateStoreError>>;
+
+    /// The stored master key, else the one derived from the stored account entropy pool,
+    /// which is then stored.
+    fn fetch_or_derive_master_key(
+        &self,
+    ) -> impl Future<Output = Result<Option<MasterKey>, Self::StateStoreError>> {
+        async move {
+            if let Some(master_key) = self.fetch_master_key().await? {
+                return Ok(Some(master_key));
+            }
+            let Some(aep) = self.fetch_account_entropy_pool().await? else {
+                return Ok(None);
+            };
+            let master_key = master_key_from_account_entropy_pool(&aep);
+            self.store_master_key(Some(&master_key)).await?;
+            Ok(Some(master_key))
+        }
+    }
+}
+
+/// Signal clients call the SVR key derived from the account entropy pool the master key.
+pub(crate) fn master_key_from_account_entropy_pool(aep: &AccountEntropyPool) -> MasterKey {
+    MasterKey {
+        inner: aep.derive_svr_key(),
+    }
 }
 
 /// Stores messages, contacts, groups and profiles
