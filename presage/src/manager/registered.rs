@@ -2917,7 +2917,8 @@ async fn upsert_contact_from_profile<S: Store>(
     sender: ServiceId,
     profile_key: ProfileKey,
 ) -> Result<(), Error<<S as Store>::Error>> {
-    if store.contact_by_id(&sender).await?.is_none()
+    let existing = store.contact_by_id(&sender).await?;
+    if existing.is_none()
         || store
             .profile_key(&sender)
             .await?
@@ -2928,34 +2929,44 @@ async fn upsert_contact_from_profile<S: Store>(
             let encrypted_profile = identified_websocket
                 .retrieve_profile_by_id(aci, Some(profile_key))
                 .await?;
-            let profile_cipher = ProfileCipher::new(profile_key);
-            let decrypted_profile = profile_cipher.decrypt(encrypted_profile)?;
+            let decrypted_profile = ProfileCipher::new(profile_key).decrypt(encrypted_profile)?;
 
-            let contact = Contact {
-                uuid: sender_uuid,
-                phone_number: None,
-                name: decrypted_profile
-                    .name
-                    // FIXME: this assumes [firstname] [lastname]
-                    .map(|pn| {
-                        if let Some(family_name) = pn.family_name {
-                            format!("{} {}", pn.given_name, family_name)
-                        } else {
-                            pn.given_name
-                        }
-                    })
-                    .unwrap_or_default(),
-                profile_key: profile_key.bytes.to_vec(),
-                expire_timer: data_message.expire_timer.unwrap_or_default(),
-                expire_timer_version: data_message.expire_timer_version.unwrap_or(1),
-                inbox_position: 0,
-                avatar: None,
-                verified: Verified::default(),
-            };
-
-            info!(%sender_uuid, "saved contact on first sight");
-            store.save_contact(&contact).await?;
+            // The profile (and its name) lives in the profiles table, keyed by
+            // profile key. It must never overwrite a contact: contact and
+            // storage service sync carry the phone number and the user's own
+            // name for the contact, which a profile name must not replace.
+            store
+                .save_profile(sender_uuid, profile_key, decrypted_profile, Utc::now())
+                .await?;
             store.upsert_profile_key(&sender_uuid, profile_key).await?;
+
+            match existing {
+                Some(mut contact) => {
+                    // Known contact: only record the (new) profile key.
+                    if contact.profile_key != profile_key.bytes {
+                        contact.profile_key = profile_key.bytes.to_vec();
+                        store.save_contact(&contact).await?;
+                    }
+                }
+                None => {
+                    // First sight of a non-contact: a minimal row (it carries
+                    // the per-thread expire timer), without a name: a profile
+                    // name is not a contact name.
+                    let contact = Contact {
+                        uuid: sender_uuid,
+                        phone_number: None,
+                        name: String::new(),
+                        profile_key: profile_key.bytes.to_vec(),
+                        expire_timer: data_message.expire_timer.unwrap_or_default(),
+                        expire_timer_version: data_message.expire_timer_version.unwrap_or(1),
+                        inbox_position: 0,
+                        avatar: None,
+                        verified: Verified::default(),
+                    };
+                    info!(%sender_uuid, "saved nameless contact on first sight");
+                    store.save_contact(&contact).await?;
+                }
+            }
         } else {
             debug!("not storing profile for PNI contact");
         }
