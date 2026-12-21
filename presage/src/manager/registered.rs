@@ -748,6 +748,20 @@ impl<S: Store> Manager<S, Registered> {
                             };
                             match envelope {
                                 Ok(Some(mut content)) => {
+                                    // Sync messages are only valid from our own account; this
+                                    // runs before any of them is handled below.
+                                    if let Some(kind) = sync_message_from_other_account(
+                                        &content,
+                                        state.manager.state.data.service_ids.aci(),
+                                    ) {
+                                        warn!(
+                                            kind,
+                                            "dropping sync message not sent by our own account"
+                                        );
+                                        ack.ack();
+                                        continue;
+                                    }
+
                                     match is_blocked(&state.manager.store, &content).await {
                                         Ok(true) => {
                                             debug!(sender = %content.metadata.sender.service_id_string(), "dropping message from blocked contact or group");
@@ -2567,6 +2581,47 @@ fn delivery_receipt_timestamp(content: &Content) -> Option<u64> {
     }
 }
 
+/// The kind of a sync message whose sender is not our own ACI, or `None` when
+/// `content` is not a sync message or comes from our own account.
+fn sync_message_from_other_account(content: &Content, own_aci: Aci) -> Option<&'static str> {
+    let ContentBody::SynchronizeMessage(sync) = &content.body else {
+        return None;
+    };
+    if content.metadata.sender == ServiceId::Aci(own_aci) {
+        return None;
+    }
+    Some(sync_message_kind(sync))
+}
+
+fn sync_message_kind(sync: &SyncMessage) -> &'static str {
+    match &sync.content {
+        Some(SyncContent::Sent(_)) => "sent",
+        Some(SyncContent::Contacts(_)) => "contacts",
+        Some(SyncContent::Request(_)) => "request",
+        Some(SyncContent::Blocked(_)) => "blocked",
+        Some(SyncContent::Verified(_)) => "verified",
+        Some(SyncContent::Configuration(_)) => "configuration",
+        Some(SyncContent::ViewOnceOpen(_)) => "view once open",
+        Some(SyncContent::FetchLatest(_)) => "fetch latest",
+        Some(SyncContent::Keys(_)) => "keys",
+        Some(SyncContent::MessageRequestResponse(_)) => "message request response",
+        Some(SyncContent::OutgoingPayment(_)) => "outgoing payment",
+        Some(SyncContent::PniChangeNumber(_)) => "pni change number",
+        Some(SyncContent::CallEvent(_)) => "call event",
+        Some(SyncContent::CallLinkUpdate(_)) => "call link update",
+        Some(SyncContent::CallLogEvent(_)) => "call log event",
+        Some(SyncContent::DeleteForMe(_)) => "delete for me",
+        Some(SyncContent::DeviceNameChange(_)) => "device name change",
+        Some(SyncContent::AttachmentBackfillRequest(_)) => "attachment backfill request",
+        Some(SyncContent::AttachmentBackfillResponse(_)) => "attachment backfill response",
+        Some(SyncContent::UsernameChange(_)) => "username change",
+        None if !sync.read.is_empty() => "read",
+        None if !sync.viewed.is_empty() => "viewed",
+        None if !sync.sticker_pack_operation.is_empty() => "sticker pack operation",
+        None => "other",
+    }
+}
+
 // Same rules as Signal-Android's `MessageContentProcessor.shouldIgnore`.
 async fn is_blocked<S: Store>(store: &S, content: &Content) -> Result<bool, S::Error> {
     if matches!(
@@ -3075,4 +3130,97 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use libsignal_service::protocol::Pni;
+
+    use super::*;
+
+    const OWN: Uuid = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
+    const OTHER: Uuid = Uuid::from_u128(0x2222_2222_2222_4222_8222_2222_2222_2222);
+
+    fn content_from(sender: ServiceId, body: impl Into<ContentBody>) -> Content {
+        let at = Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+        Content::from_body(
+            body,
+            Metadata {
+                sender,
+                destination: Aci::from(OWN).into(),
+                sender_device: *DEFAULT_DEVICE_ID,
+                pni_verified: None,
+                client_timestamp: at,
+                server_timestamp: at,
+                needs_receipt: false,
+                unidentified_sender: false,
+                was_plaintext: false,
+                server_guid: None,
+            },
+        )
+    }
+
+    fn sync_request() -> SyncMessage {
+        SyncMessage {
+            content: Some(SyncContent::Request(sync_message::Request {
+                r#type: Some(sync_message::request::Type::Contacts.into()),
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sync_message_from_our_own_aci_is_kept() {
+        let content = content_from(Aci::from(OWN).into(), sync_request());
+        assert_eq!(
+            sync_message_from_other_account(&content, Aci::from(OWN)),
+            None
+        );
+    }
+
+    #[test]
+    fn sync_message_from_another_aci_is_dropped() {
+        let content = content_from(Aci::from(OTHER).into(), sync_request());
+        assert_eq!(
+            sync_message_from_other_account(&content, Aci::from(OWN)),
+            Some("request")
+        );
+    }
+
+    #[test]
+    fn sync_message_from_a_pni_is_dropped() {
+        // Even a PNI sharing our ACI's uuid is not our own account.
+        for pni in [OTHER, OWN] {
+            let content = content_from(Pni::from(pni).into(), sync_request());
+            assert_eq!(
+                sync_message_from_other_account(&content, Aci::from(OWN)),
+                Some("request")
+            );
+        }
+    }
+
+    #[test]
+    fn other_content_from_another_account_is_not_a_sync_message() {
+        let content = content_from(
+            Aci::from(OTHER).into(),
+            DataMessage {
+                body: Some("hi".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            sync_message_from_other_account(&content, Aci::from(OWN)),
+            None
+        );
+    }
+
+    #[test]
+    fn sync_kind_names_the_repeated_fields_too() {
+        let read = SyncMessage {
+            read: vec![sync_message::Read::default()],
+            ..Default::default()
+        };
+        assert_eq!(sync_message_kind(&read), "read");
+        assert_eq!(sync_message_kind(&SyncMessage::default()), "other");
+    }
 }
