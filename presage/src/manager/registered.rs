@@ -1408,6 +1408,9 @@ impl<S: Store> Manager<S, Registered> {
             .await?;
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
+        // Reconnecting could fail after the message has gone out.
+        let mut identified_websocket = self.identified_websocket(false).await?;
+
         sender
             .send_message(
                 &recipient,
@@ -1441,7 +1444,6 @@ impl<S: Store> Manager<S, Registered> {
             body: content_body,
         };
 
-        let mut identified_websocket = self.identified_websocket(false).await?;
         save_message(
             &mut self.store,
             &mut identified_websocket,
