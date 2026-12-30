@@ -36,7 +36,7 @@ use libsignal_service::{
     },
     provisioning::ProvisioningError,
     push_service::{HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
-    sender::{AttachmentSpec, AttachmentUploadError},
+    sender::{AttachmentSpec, AttachmentUploadError, SendMessageResult},
     session_lock::SessionLock,
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
@@ -1556,12 +1556,34 @@ impl<S: Store> Manager<S, Registered> {
     /// This method will automatically update the [DataMessage::expire_timer] if it is set to
     /// [None] such that the chat will keep the current expire timer, as well as potentially attach
     /// link previews. The actually sent message is returned.
+    ///
+    /// Fails if a member didn't get it, even if others did. See
+    /// [`Self::send_message_to_group_with_results`] to tell these apart.
     pub async fn send_message_to_group(
         &mut self,
         master_key_bytes: &[u8],
         message: impl Into<ContentBody>,
         timestamp: u64,
     ) -> Result<Content, Error<S::Error>> {
+        let (content, mut results) = self
+            .send_message_to_group_with_results(master_key_bytes, message, timestamp)
+            .await?;
+        match take_error(&mut results) {
+            Some(error) => Err(error.into()),
+            None => Ok(content),
+        }
+    }
+
+    /// Like [`Self::send_message_to_group`], but also returns the result for each recipient.
+    ///
+    /// The message is sent, and saved in the store, once a single member got it. It fails with
+    /// the first error if nobody did, other than [`MessageSenderError::NotFound`].
+    pub async fn send_message_to_group_with_results(
+        &mut self,
+        master_key_bytes: &[u8],
+        message: impl Into<ContentBody>,
+        timestamp: u64,
+    ) -> Result<(Content, Vec<(ServiceId, SendMessageResult)>), Error<S::Error>> {
         let mut content_body = message.into();
         let master_key_bytes = master_key_bytes
             .try_into()
@@ -1611,25 +1633,18 @@ impl<S: Store> Manager<S, Registered> {
             ));
         }
 
+        // Reconnecting could fail after the message has gone out to some.
+        let mut identified_websocket = self.identified_websocket(false).await?;
+
         let online_only = false;
         let results = sender
-            .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
+            .send_message_to_group(&recipients, content_body.clone(), timestamp, online_only)
             .await;
-
-        // TODO: Handle the NotFound error in the future by removing all sessions to this UUID and marking it as unregistered, not sending any messages to this contact anymore.
-        results
-            .into_iter()
-            .find(|res| match res {
-                Ok(_) => false,
-                // Ignore any NotFound errors, those mean that e.g. some contact in a group deleted his account.
-                Err(MessageSenderError::NotFound { service_id }) => {
-                    debug!(service_id = %service_id.service_id_string(), "recipient not found, skipping sent message result");
-                    false
-                }
-                // return first error if any
-                Err(_) => true,
-            })
-            .transpose()?;
+        let recipients = recipients.into_iter().map(|(recipient, ..)| recipient);
+        let mut results = recipients.zip(results).collect();
+        if let Some(error) = take_error_if_unsent(&mut results) {
+            return Err(error.into());
+        }
 
         if let (Some(body), Some(data_message)) = (full_body, data_message_mut(&mut content_body)) {
             data_message.body = Some(body);
@@ -1652,7 +1667,6 @@ impl<S: Store> Manager<S, Registered> {
             body: content_body,
         };
 
-        let mut identified_websocket = self.identified_websocket(false).await?;
         save_message(
             &mut self.store,
             &mut identified_websocket,
@@ -1661,7 +1675,7 @@ impl<S: Store> Manager<S, Registered> {
         )
         .await?;
 
-        Ok(content)
+        Ok((content, results))
     }
 
     async fn attach_long_text(
@@ -3284,6 +3298,33 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
     Ok(())
 }
 
+/// Takes the first error of a group message.
+fn take_error<T>(
+    results: &mut Vec<(ServiceId, Result<T, MessageSenderError>)>,
+) -> Option<MessageSenderError> {
+    // TODO: Handle the NotFound error in the future by removing all sessions to this UUID and marking it as unregistered, not sending any messages to this contact anymore.
+    let first = results.iter().position(|(_, result)| match result {
+        Ok(_) => false,
+        // Ignore any NotFound errors, those mean that e.g. some contact in a group deleted his account.
+        Err(MessageSenderError::NotFound { service_id }) => {
+            debug!(service_id = %service_id.service_id_string(), "recipient not found, skipping sent message result");
+            false
+        }
+        Err(_) => true,
+    })?;
+    results.swap_remove(first).1.err()
+}
+
+/// Like [`take_error`], but only if the message reached nobody.
+fn take_error_if_unsent<T>(
+    results: &mut Vec<(ServiceId, Result<T, MessageSenderError>)>,
+) -> Option<MessageSenderError> {
+    if results.iter().any(|(_, result)| result.is_ok()) {
+        return None;
+    }
+    take_error(results)
+}
+
 #[cfg(test)]
 mod transfer_archive_tests {
     use super::{TransferArchive, TransferArchiveResponse};
@@ -3404,5 +3445,73 @@ mod tests {
         };
         assert_eq!(sync_message_kind(&read), "read");
         assert_eq!(sync_message_kind(&SyncMessage::default()), "other");
+    }
+
+    fn group_results<const N: usize>(
+        results: [Result<(), MessageSenderError>; N],
+    ) -> Vec<(ServiceId, Result<(), MessageSenderError>)> {
+        let recipients = (1..).map(|n| ServiceId::from(Aci::from(Uuid::from_u128(n))));
+        recipients.zip(results).collect()
+    }
+
+    fn not_found() -> MessageSenderError {
+        MessageSenderError::NotFound {
+            service_id: Aci::from(OTHER).into(),
+        }
+    }
+
+    #[test]
+    fn group_message_that_reached_someone_keeps_every_result() {
+        let mut results = group_results([
+            Err(MessageSenderError::MaximumRetriesLimitExceeded),
+            Ok(()),
+            Err(not_found()),
+        ]);
+        assert!(take_error_if_unsent(&mut results).is_none());
+        assert!(matches!(
+            results[..],
+            [
+                (_, Err(MessageSenderError::MaximumRetriesLimitExceeded)),
+                (_, Ok(())),
+                (_, Err(MessageSenderError::NotFound { .. })),
+            ]
+        ));
+    }
+
+    #[test]
+    fn group_message_that_reached_nobody_fails_with_the_first_error() {
+        let mut results = group_results([
+            Err(not_found()),
+            Err(MessageSenderError::MaximumRetriesLimitExceeded),
+            Err(MessageSenderError::NoMessagesToSend),
+        ]);
+        assert!(matches!(
+            take_error_if_unsent(&mut results),
+            Some(MessageSenderError::MaximumRetriesLimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn group_message_without_reachable_recipients_is_sent() {
+        assert!(take_error_if_unsent(&mut group_results([])).is_none());
+        let mut results = group_results([Err(not_found())]);
+        assert!(take_error_if_unsent(&mut results).is_none());
+        assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn group_message_that_missed_someone_has_an_error() {
+        let mut results = group_results([
+            Ok(()),
+            Err(not_found()),
+            Err(MessageSenderError::MaximumRetriesLimitExceeded),
+            Err(MessageSenderError::NoMessagesToSend),
+        ]);
+        assert!(matches!(
+            take_error(&mut results),
+            Some(MessageSenderError::MaximumRetriesLimitExceeded)
+        ));
+        assert!(take_error(&mut group_results([Ok(()), Err(not_found())])).is_none());
+        assert!(take_error(&mut group_results([])).is_none());
     }
 }
