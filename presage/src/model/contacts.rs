@@ -7,8 +7,12 @@ use libsignal_service::{
 };
 use serde::{Deserialize, Serialize};
 
-const fn default_expire_timer_version() -> u32 {
-    2
+/// The version of a chat's expire timer that was never set, as in Signal's apps. Setting it for
+/// the first time makes it 2.
+pub(crate) const INITIAL_EXPIRE_TIMER_VERSION: u32 = 1;
+
+const fn initial_expire_timer_version() -> u32 {
+    INITIAL_EXPIRE_TIMER_VERSION
 }
 
 /// Mirror of the protobuf ContactDetails message
@@ -23,7 +27,7 @@ pub struct Contact {
     pub verified: Verified,
     pub profile_key: Vec<u8>,
     pub expire_timer: u32,
-    #[serde(default = "default_expire_timer_version")]
+    #[serde(default = "initial_expire_timer_version")]
     pub expire_timer_version: u32,
     pub inbox_position: u32,
     #[serde(skip)]
@@ -39,7 +43,8 @@ impl From<libsignal_service::models::Contact> for Contact {
             verified: Default::default(),
             profile_key: Default::default(),
             expire_timer: c.expire_timer,
-            expire_timer_version: c.expire_timer_version,
+            // 0 if the primary didn't send one.
+            expire_timer_version: c.expire_timer_version.max(INITIAL_EXPIRE_TIMER_VERSION),
             inbox_position: c.inbox_position,
             avatar: c.avatar,
         }
@@ -75,7 +80,7 @@ impl Contact {
             expire_timer: existing.as_ref().map_or(0, |c| c.expire_timer),
             expire_timer_version: existing
                 .as_ref()
-                .map_or_else(default_expire_timer_version, |c| c.expire_timer_version),
+                .map_or(INITIAL_EXPIRE_TIMER_VERSION, |c| c.expire_timer_version),
             inbox_position: existing.as_ref().map_or(0, |c| c.inbox_position),
             avatar: existing.and_then(|c| c.avatar),
         })
@@ -176,6 +181,39 @@ mod tests {
         assert_eq!(contact.expire_timer_version, 7);
         assert_eq!(contact.inbox_position, 3);
         assert!(contact.phone_number.is_some());
+    }
+
+    #[test]
+    fn a_new_contact_has_the_initial_timer_version() {
+        let aci = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+        let contact = Contact::from_contact_record(&record(aci), None).unwrap();
+        assert_eq!((contact.expire_timer, contact.expire_timer_version), (0, 1));
+
+        let mut stored = serde_json::to_value(&contact).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("expire_timer_version")
+            .unwrap();
+        let contact: Contact = serde_json::from_value(stored).unwrap();
+        assert_eq!(contact.expire_timer_version, 1);
+    }
+
+    #[test]
+    fn a_synced_contact_without_a_timer_version_has_the_initial_one() {
+        let synced = |expire_timer_version| {
+            Contact::from(libsignal_service::models::Contact {
+                uuid: Uuid::from_u128(1),
+                phone_number: None,
+                name: String::new(),
+                expire_timer: 3600,
+                expire_timer_version,
+                inbox_position: 0,
+                avatar: None,
+            })
+        };
+        assert_eq!(synced(0).expire_timer_version, 1);
+        assert_eq!(synced(5).expire_timer_version, 5);
     }
 
     #[test]

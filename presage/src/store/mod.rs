@@ -272,6 +272,9 @@ pub trait ContentsStore: Send + Sync {
 
     /// Update the expire timer from a [Thread], which corresponds to either [Contact::expire_timer]
     /// or [Group::disappearing_messages_timer].
+    ///
+    /// A contact's timer only changes with a newer version. With the version we have, as Signal's
+    /// apps also take it, a running timer still replaces ours.
     fn update_expire_timer(
         &mut self,
         thread: &Thread,
@@ -285,7 +288,7 @@ pub trait ContentsStore: Send + Sync {
                     let contact = self.contact_by_id(uuid).await?;
                     if let Some(mut contact) = contact {
                         let current_version = contact.expire_timer_version;
-                        if version <= current_version {
+                        if version < current_version || (version == current_version && timer == 0) {
                             return Ok(());
                         }
                         contact.expire_timer_version = version;
