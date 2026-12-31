@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use presage::{
     libsignal_service::{
+        content::ContentBody,
         prelude::{ProtobufMessage, ServiceError, Uuid, phonenumber},
         proto::{Content, DataMessage, Envelope, content, envelope},
         protocol::{
@@ -325,4 +326,25 @@ async fn each_database_has_a_lock_of_its_own() {
     let _step = first.step().await;
     let other = tokio::time::timeout(Duration::from_millis(100), second.step());
     assert!(other.await.is_ok());
+}
+
+/// It has no content, so there is nothing to decrypt.
+#[tokio::test]
+async fn the_servers_delivery_receipt_is_received() {
+    let alice = Alice::new().await;
+    let envelope = Envelope {
+        r#type: Some(envelope::Type::ServerDeliveryReceipt.into()),
+        source_service_id: Some(address(7).name().into()),
+        source_device_id: Some(1),
+        destination_service_id: Some(alice.address.name().into()),
+        client_timestamp: Some(5),
+        server_timestamp: Some(6),
+        ..Default::default()
+    };
+    let received = alice.receiving.open_envelope(envelope).await.unwrap();
+    let body = received.expect("a receipt").body;
+    assert!(
+        matches!(&body, ContentBody::ReceiptMessage(receipt) if receipt.timestamp == [5]),
+        "{body:?}"
+    );
 }

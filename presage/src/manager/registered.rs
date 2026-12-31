@@ -1455,6 +1455,12 @@ impl<S: Store> Manager<S, Registered> {
     ///
     /// Returns `None` if there is nothing in it for us.
     pub async fn open_envelope(&self, envelope: Envelope) -> Result<Option<Content>, ServiceError> {
+        if envelope.is_receipt() {
+            return Ok(server_delivery_receipt(
+                &envelope,
+                self.state.data.service_ids.aci(),
+            ));
+        }
         match envelope.parse_destination_service_id() {
             None => {
                 warn!("Message has no destination service ID, dropping.");
@@ -3520,6 +3526,37 @@ async fn set_account_attributes<S: Store>(
     Ok(())
 }
 
+/// The server's own receipt, for a message of ours that wasn't sealed, as the delivery receipt that
+/// the recipient's device sends for a sealed one. The server refuses such envelopes from clients
+/// (`IncomingMessage`), and puts nothing in them, so neither does this look at the content.
+fn server_delivery_receipt(envelope: &Envelope, own_aci: Aci) -> Option<Content> {
+    if envelope.parse_destination_service_id()? != ServiceId::Aci(own_aci) {
+        return None;
+    }
+    // The server puts the time of the delivered message here. The receipt must not have it for its
+    // own, or it replaces that message in the store.
+    let delivered = envelope.client_timestamp?;
+    let sent = envelope.server_timestamp?.try_into().ok()?;
+    let sent = Utc.timestamp_millis_opt(sent).single()?;
+    let metadata = Metadata {
+        sender: envelope.parse_source_service_id()?,
+        destination: Aci::into(own_aci),
+        sender_device: envelope.source_device_id().try_into().ok()?,
+        pni_verified: None,
+        client_timestamp: sent,
+        server_timestamp: sent,
+        needs_receipt: false,
+        unidentified_sender: false,
+        was_plaintext: false,
+        server_guid: envelope.parse_server_guid(),
+    };
+    let receipt = ReceiptMessage {
+        r#type: Some(receipt_message::Type::Delivery.into()),
+        timestamp: vec![delivered],
+    };
+    Some(Content::from_body(receipt, metadata))
+}
+
 async fn register_pre_keys<S: Store>(
     store: &S,
     account_manager: &mut AccountManager,
@@ -3629,6 +3666,7 @@ mod transfer_archive_tests {
 
 #[cfg(test)]
 mod tests {
+    use libsignal_service::proto::envelope;
     use libsignal_service::protocol::Pni;
 
     use super::*;
@@ -3679,6 +3717,66 @@ mod tests {
                 "{status}"
             );
             assert_eq!(DeviceStatus::from_answer(status, false), None, "{status}");
+        }
+    }
+
+    /// As `ReceiptSender` makes them.
+    fn server_receipt() -> Envelope {
+        Envelope {
+            r#type: Some(envelope::Type::ServerDeliveryReceipt.into()),
+            source_service_id_binary: Some(Aci::from(OTHER).service_id_binary()),
+            source_device_id: Some(3),
+            destination_service_id_binary: Some(Aci::from(OWN).service_id_binary()),
+            client_timestamp: Some(1_700_000_000_000),
+            server_timestamp: Some(1_700_000_000_999),
+            urgent: Some(false),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_servers_receipt_is_a_delivery_receipt() {
+        for source in [ServiceId::from(Aci::from(OTHER)), Pni::from(OTHER).into()] {
+            let envelope = Envelope {
+                source_service_id_binary: Some(source.service_id_binary()),
+                ..server_receipt()
+            };
+            let content = server_delivery_receipt(&envelope, OWN.into()).expect("a receipt");
+            assert_eq!(content.metadata.sender, source);
+            assert_eq!(u32::from(content.metadata.sender_device), 3);
+            assert!(!content.metadata.needs_receipt);
+            // The store has one message per time and thread: ours must stay.
+            let at = content.metadata.client_timestamp.timestamp_millis();
+            assert_eq!(at, 1_700_000_000_999);
+            let ContentBody::ReceiptMessage(receipt) = content.body else {
+                panic!("{:?}", content.body);
+            };
+            assert_eq!(receipt.r#type(), receipt_message::Type::Delivery);
+            assert_eq!(receipt.timestamp, [1_700_000_000_000]);
+        }
+    }
+
+    #[test]
+    fn an_incomplete_or_misdirected_server_receipt_is_dropped() {
+        for envelope in [
+            Envelope {
+                source_service_id_binary: None,
+                ..server_receipt()
+            },
+            Envelope {
+                client_timestamp: None,
+                ..server_receipt()
+            },
+            Envelope {
+                destination_service_id_binary: None,
+                ..server_receipt()
+            },
+            Envelope {
+                destination_service_id_binary: Some(Aci::from(OTHER).service_id_binary()),
+                ..server_receipt()
+            },
+        ] {
+            assert!(server_delivery_receipt(&envelope, OWN.into()).is_none());
         }
     }
 
