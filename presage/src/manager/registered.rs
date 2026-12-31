@@ -27,8 +27,8 @@ use libsignal_service::{
         sync_message::{
             self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
-        AttachmentPointer, CallMessage, ContactRecord, DataMessage, EditMessage, GroupContextV2,
-        NullMessage, ReceiptMessage, StoryMessage, SyncMessage, Verified,
+        AttachmentPointer, CallMessage, ContactRecord, DataMessage, DeviceName, EditMessage,
+        GroupContextV2, NullMessage, ReceiptMessage, StoryMessage, SyncMessage, Verified,
     },
     protocol::{
         Aci, DeviceId, IdentityKey, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind,
@@ -138,6 +138,15 @@ impl Registered {
             .device_id
             .and_then(|d| d.try_into().ok())
             .unwrap_or(*DEFAULT_DEVICE_ID)
+    }
+
+    fn registration_type(&self) -> RegistrationType {
+        // The primary is device 1; a linked device may have no name stored.
+        if self.device_id() == *DEFAULT_DEVICE_ID {
+            RegistrationType::Primary
+        } else {
+            RegistrationType::Secondary
+        }
     }
 
     pub(crate) fn identified_push_service(&self) -> PushService {
@@ -686,6 +695,7 @@ impl<S: Store> Manager<S, Registered> {
 
         let store_inner = self.store.clone();
         let registration_data_inner = self.registration_data().clone();
+        let registration_type = self.registration_type();
 
         // We make a task to update the account attributes and refresh pre keys as needed that will
         // only yield a value if one of the two operations fail (stop signal).
@@ -693,9 +703,13 @@ impl<S: Store> Manager<S, Registered> {
         // This is necessary because in this context, we can't do the classic tokio::spawn with a
         // oneshot::channel() or CancellationToken because of !Send constraints in the Store.
         let refresh_registration_task = async move {
-            if let Err(error) =
-                set_account_attributes(&mut account_manager, &store_inner, &registration_data_inner)
-                    .await
+            if let Err(error) = set_account_attributes(
+                &mut account_manager,
+                &store_inner,
+                &registration_data_inner,
+                registration_type,
+            )
+            .await
             {
                 error!(%error, "failed to set account attributes, this is problematic and should never happen!");
             }
@@ -789,14 +803,13 @@ impl<S: Store> Manager<S, Registered> {
                                         ));
                                     }
 
-                                    if let ContentBody::SynchronizeMessage(SyncMessage {
-                                        content: Some(SyncContent::Request(request)),
-                                        ..
-                                    }) = &content.body
-                                    {
+                                    if let Some(request_type) = sync_request_to_answer(
+                                        state.manager.registration_type(),
+                                        &content.body,
+                                    ) {
                                         use libsignal_service::content::sync_message::request::Type as RequestType;
 
-                                        match request.r#type() {
+                                        match request_type {
                                             RequestType::Contacts => {
                                                 let contacts = state
                                                     .manager
@@ -2099,11 +2112,7 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Returns how this client was registered, either as a primary or secondary device.
     pub fn registration_type(&self) -> RegistrationType {
-        if self.state.data.device_name.is_some() {
-            RegistrationType::Secondary
-        } else {
-            RegistrationType::Primary
-        }
+        self.state.registration_type()
     }
 
     /// As a primary device, link a secondary device.
@@ -2612,6 +2621,26 @@ fn delivery_receipt_timestamp(content: &Content) -> Option<u64> {
     }
 }
 
+/// The type of a sync request that this device has to answer. A linked device leaves them to the
+/// primary, as Signal's apps do: the answer reaches every device.
+fn sync_request_to_answer(
+    registration_type: RegistrationType,
+    body: &ContentBody,
+) -> Option<sync_message::request::Type> {
+    let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(SyncContent::Request(request)),
+        ..
+    }) = body
+    else {
+        return None;
+    };
+    if registration_type == RegistrationType::Secondary {
+        debug!(r#type = ?request.r#type(), "leaving a sync request to the primary");
+        return None;
+    }
+    Some(request.r#type())
+}
+
 /// The kind of a sync message whose sender is not our own ACI, or `None` when
 /// `content` is not a sync message or comes from our own account.
 fn sync_message_from_other_account(content: &Content, own_aci: Aci) -> Option<&'static str> {
@@ -3064,15 +3093,60 @@ async fn upsert_contact_from_profile<S: Store>(
     Ok(())
 }
 
+/// The capabilities presage has, on any device.
+fn capabilities() -> DeviceCapabilities {
+    DeviceCapabilities {
+        storage: true,
+        transfer: false,
+        attachment_backfill: false,
+        spqr: true,
+        profiles_v2: false,
+        username_change_sync_message: true,
+    }
+}
+
+/// What a device tells the server about itself on connecting.
+#[derive(Debug)]
+enum RegistrationUpdate {
+    Account(Box<AccountAttributes>),
+    Capabilities(DeviceCapabilities),
+}
+
+impl RegistrationUpdate {
+    /// `None` if the primary has no PNI registration ID.
+    fn new(
+        registration_type: RegistrationType,
+        data: &RegistrationData,
+        name: Option<DeviceName>,
+    ) -> Option<Self> {
+        // The attributes also set the account's registration lock, discoverability and access
+        // key, which are the primary's to set; Signal-Desktop, linked, sends only its capabilities.
+        if registration_type == RegistrationType::Secondary {
+            return Some(Self::Capabilities(capabilities()));
+        }
+        Some(Self::Account(Box::new(AccountAttributes {
+            fetches_messages: true,
+            registration_id: data.registration_id,
+            pni_registration_id: data.pni_registration_id?,
+            name,
+            registration_lock: None,
+            unidentified_access_key: Some(data.profile_key.derive_access_key().to_vec()),
+            unrestricted_unidentified_access: false,
+            capabilities: Some(capabilities()),
+            discoverable_by_phone_number: true,
+            recovery_password: None,
+            video: false,
+            voice: false,
+        })))
+    }
+}
+
 async fn set_account_attributes<S: Store>(
     account_manager: &mut AccountManager,
     store: &S,
     data: &RegistrationData,
+    registration_type: RegistrationType,
 ) -> Result<(), Error<S::Error>> {
-    trace!("setting account attributes");
-
-    let pni_registration_id = data.pni_registration_id.ok_or(Error::RelinkNecessary)?;
-
     let name = if let Some(device_name) = data.device_name() {
         let aci_key_pair = store.aci_protocol_store().get_identity_key_pair().await?;
         let mut rng = rng();
@@ -3085,31 +3159,18 @@ async fn set_account_attributes<S: Store>(
         None
     };
 
-    account_manager
-        .set_account_attributes(AccountAttributes {
-            fetches_messages: true,
-            registration_id: data.registration_id,
-            pni_registration_id,
-            name,
-            registration_lock: None,
-            unidentified_access_key: Some(data.profile_key.derive_access_key().to_vec()),
-            unrestricted_unidentified_access: false,
-            capabilities: Some(DeviceCapabilities {
-                storage: true,
-                transfer: false,
-                attachment_backfill: false,
-                spqr: true,
-                profiles_v2: false,
-                username_change_sync_message: true,
-            }),
-            discoverable_by_phone_number: true,
-            recovery_password: None,
-            video: false,
-            voice: false,
-        })
-        .await?;
-
-    trace!("done setting account attributes");
+    match RegistrationUpdate::new(registration_type, data, name).ok_or(Error::RelinkNecessary)? {
+        RegistrationUpdate::Account(attributes) => {
+            trace!("setting account attributes");
+            account_manager.set_account_attributes(*attributes).await?;
+        }
+        RegistrationUpdate::Capabilities(capabilities) => {
+            trace!("setting device capabilities");
+            account_manager
+                .set_device_capabilities(&capabilities)
+                .await?;
+        }
+    }
     Ok(())
 }
 
@@ -3280,6 +3341,102 @@ mod tests {
         };
         assert_eq!(sync_message_kind(&read), "read");
         assert_eq!(sync_message_kind(&SyncMessage::default()), "other");
+    }
+
+    fn registration(device_id: Option<u32>, device_name: Option<&str>) -> RegistrationData {
+        RegistrationData {
+            signal_servers: SignalServers::Staging,
+            device_name: device_name.map(Into::into),
+            phone_number: format!("+1555{:07}", 100_001).parse().unwrap(),
+            service_ids: ServiceIds {
+                aci: OWN,
+                pni: OTHER,
+            },
+            password: "password".into(),
+            device_id,
+            registration_id: 1,
+            pni_registration_id: Some(2),
+            profile_key: ProfileKey::create([7; 32]),
+            ephemeral_backup_key: None,
+        }
+    }
+
+    #[test]
+    fn the_device_id_tells_the_primary_from_a_linked_device() {
+        for (device_id, device_name, expected) in [
+            (None, None, RegistrationType::Primary),
+            (Some(1), None, RegistrationType::Primary),
+            (Some(1), Some("phone"), RegistrationType::Primary),
+            (Some(2), Some("desktop"), RegistrationType::Secondary),
+            (Some(2), None, RegistrationType::Secondary),
+        ] {
+            let registered = Registered::with_data(registration(device_id, device_name));
+            assert_eq!(
+                registered.registration_type(),
+                expected,
+                "device {device_id:?} named {device_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_linked_device_sends_only_its_capabilities() {
+        let data = registration(Some(2), Some("desktop"));
+        let update = RegistrationUpdate::new(RegistrationType::Secondary, &data, None);
+        let Some(RegistrationUpdate::Capabilities(sent)) = update else {
+            panic!("the account's attributes are the primary's: {update:?}");
+        };
+        let serde_json::Value::Object(sent) = serde_json::to_value(sent).unwrap() else {
+            panic!("not an object");
+        };
+        assert_eq!(sent["spqr"], true);
+        assert!(sent.values().all(|value| value.is_boolean()), "{sent:?}");
+        for account_wide in [
+            "registrationLock",
+            "discoverableByPhoneNumber",
+            "unidentifiedAccessKey",
+            "unrestrictedUnidentifiedAccess",
+        ] {
+            assert!(!sent.contains_key(account_wide), "{account_wide}");
+        }
+    }
+
+    #[test]
+    fn the_primary_sends_the_account_attributes() {
+        let data = registration(None, None);
+        let update = RegistrationUpdate::new(RegistrationType::Primary, &data, None);
+        let Some(RegistrationUpdate::Account(sent)) = update else {
+            panic!("{update:?}");
+        };
+        assert_eq!(sent.pni_registration_id, 2);
+        assert_eq!(sent.capabilities, Some(capabilities()));
+    }
+
+    #[test]
+    fn only_the_primary_answers_sync_requests() {
+        use sync_message::request::Type;
+        for kind in [
+            Type::Contacts,
+            Type::Keys,
+            Type::Blocked,
+            Type::Configuration,
+        ] {
+            let request = SyncMessage {
+                content: Some(SyncContent::Request(sync_message::Request {
+                    r#type: Some(kind.into()),
+                })),
+                ..Default::default()
+            };
+            let body = ContentBody::SynchronizeMessage(request);
+            let answered = |by| sync_request_to_answer(by, &body);
+            assert_eq!(answered(RegistrationType::Primary), Some(kind));
+            assert_eq!(answered(RegistrationType::Secondary), None);
+        }
+        let other = ContentBody::SynchronizeMessage(SyncMessage::default());
+        assert_eq!(
+            sync_request_to_answer(RegistrationType::Primary, &other),
+            None
+        );
     }
 
     fn group_results<const N: usize>(
