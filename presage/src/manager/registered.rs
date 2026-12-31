@@ -33,7 +33,7 @@ use libsignal_service::{
     },
     protocol::{
         Aci, DeviceId, IdentityKey, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind,
-        Username,
+        SignalProtocolError, Username,
     },
     provisioning::ProvisioningError,
     push_service::{HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
@@ -880,6 +880,7 @@ impl<S: Store> Manager<S, Registered> {
                 loop {
                     match state.encrypted_messages.next().await {
                         Some(Ok(Incoming::Envelope { envelope, ack })) => {
+                            let source = envelope.parse_source_service_id();
                             match state.manager.open_envelope(envelope).await {
                                 Ok(Some(mut content)) => {
                                     // Sync messages are only valid from our own account; this
@@ -1334,11 +1335,9 @@ impl<S: Store> Manager<S, Registered> {
                                 }
                                 Err(error) => {
                                     error!(%error, "error opening envelope, message will be skipped!");
-                                    if let libsignal_service::prelude::ServiceError::SealedSenderDecryptionError(libsignal_service::cipher::SealedSenderDecryptionError { sender: Some(sender), .. }) = &error {
-                                        if let Some(sender) = ServiceId::parse_from_service_id_string(sender.name()) {
-                                            ack.ack();
-                                            return Some((Received::DecryptionError(sender), state));
-                                        }
+                                    if let Some(undecryptable) = undecryptable(&error, source) {
+                                        ack.ack();
+                                        return Some((undecryptable, state));
                                     }
                                 }
                             }
@@ -3430,6 +3429,28 @@ fn server_delivery_receipt(envelope: &Envelope, own_aci: Aci) -> Option<Content>
     Some(Content::from_body(receipt, metadata))
 }
 
+/// What to say of an envelope that couldn't be opened. `source` is the sender on the envelope,
+/// which a sealed one doesn't have.
+fn undecryptable(error: &ServiceError, source: Option<ServiceId>) -> Option<Received> {
+    let (inner, sender) = match error {
+        ServiceError::SignalProtocolError(inner) => (inner, source),
+        ServiceError::SealedSenderDecryptionError(error) => {
+            let sender = error.sender.as_ref();
+            let sender = sender.and_then(|a| ServiceId::parse_from_service_id_string(a.name()));
+            (&error.inner, sender)
+        }
+        // An invalid envelope, which Signal's own apps ignore too.
+        _ => return None,
+    };
+    match inner {
+        // We have it already.
+        SignalProtocolError::DuplicatedMessage(..) | SignalProtocolError::SealedSenderSelfSend => {
+            None
+        }
+        _ => Some(Received::Undecryptable(sender)),
+    }
+}
+
 async fn register_pre_keys<S: Store>(
     store: &S,
     account_manager: &mut AccountManager,
@@ -3620,6 +3641,48 @@ mod tests {
             },
         ] {
             assert!(server_delivery_receipt(&envelope, OWN.into()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_decrypted_is_reported_with_its_sender() {
+        let other = ServiceId::from(Aci::from(OTHER));
+        let address = || ProtocolAddress::new(other.service_id_string(), *DEFAULT_DEVICE_ID);
+        let failure = || SignalProtocolError::InvalidState("sqlite", "no such pre-key".into());
+        let sealed = |inner, sender| cipher::SealedSenderDecryptionError { inner, sender }.into();
+        for (error, source, expected) in [
+            (failure().into(), Some(other), Some(other)),
+            (sealed(failure(), Some(address())), None, Some(other)),
+            (sealed(failure(), None), None, None),
+        ] {
+            let received = undecryptable(&error, source);
+            assert!(
+                matches!(&received, Some(Received::Undecryptable(sender)) if *sender == expected),
+                "{error:?}: {received:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_lost_with_a_duplicate_or_an_invalid_envelope() {
+        let other = ServiceId::from(Aci::from(OTHER));
+        for error in [
+            SignalProtocolError::DuplicatedMessage(1, 2).into(),
+            SignalProtocolError::SealedSenderSelfSend.into(),
+            cipher::SealedSenderDecryptionError {
+                inner: SignalProtocolError::DuplicatedMessage(1, 2),
+                sender: None,
+            }
+            .into(),
+            cipher::SealedSenderDecryptionError {
+                inner: SignalProtocolError::SealedSenderSelfSend,
+                sender: None,
+            }
+            .into(),
+            ServiceError::InvalidFrame { reason: "unknown" },
+        ] {
+            let received = undecryptable(&error, Some(other));
+            assert!(received.is_none(), "{error:?}: {received:?}");
         }
     }
 

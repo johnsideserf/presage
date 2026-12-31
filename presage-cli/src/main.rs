@@ -697,6 +697,9 @@ async fn receive<S: Store>(
                 .await
             }
             Received::DecryptionError(c) => {
+                println!("a contact failed to receive a message from us: {c:?}")
+            }
+            Received::Undecryptable(c) => {
                 println!("failed to receive a message from a contact: {c:?}")
             }
         }
