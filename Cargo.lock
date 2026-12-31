@@ -3452,6 +3452,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 name = "presage"
 version = "0.8.0-dev"
 dependencies = [
+ "async-trait",
  "axum",
  "axum-server",
  "base64 0.22.1",
@@ -3517,6 +3518,7 @@ dependencies = [
  "rand 0.9.5",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

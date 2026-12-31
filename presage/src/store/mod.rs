@@ -26,8 +26,10 @@ use libsignal_service::{
 use serde::{Deserialize, Serialize};
 use tracing::trace;
 
+mod sessions;
 mod stories;
 
+pub use sessions::{SendingSessions, SessionGuard, SessionLock};
 pub use stories::StoriesStore;
 
 use crate::{
@@ -535,6 +537,12 @@ pub trait Store:
     fn aci_protocol_store(&self) -> Self::AciStore;
 
     fn pni_protocol_store(&self) -> Self::PniStore;
+
+    /// The lock on the sessions of both protocol stores.
+    ///
+    /// It has to be the same one for everything in the process that uses these sessions, so also
+    /// for another store that was opened on the same data.
+    fn session_lock(&self) -> SessionLock;
 
     fn close(&self) -> impl Future<Output = Result<(), Self::Error>> {
         std::future::ready(Ok(()))

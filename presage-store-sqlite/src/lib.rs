@@ -1,11 +1,17 @@
-use std::{str::FromStr, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
 use presage::{
     libsignal_service::{
         libsignal_account_keys::AccountEntropyPool, prelude::MasterKey, protocol::SenderCertificate,
     },
     model::settings::Settings,
-    store::{StateStore, Store},
+    store::{SessionLock, StateStore, Store},
 };
 use protocol::{IdentityType, SqliteProtocolStore};
 use sqlx::{
@@ -29,6 +35,17 @@ use crate::error::SqlxErrorExt;
 pub struct SqliteStore {
     pub(crate) db: SqlitePool,
     pub(crate) trust_new_identities: OnNewIdentity,
+    session_lock: SessionLock,
+}
+
+/// The lock of the database at `path`, one per file in this process. An in-memory database has a
+/// unique name, so it doesn't share one.
+fn session_lock_for(path: &Path) -> SessionLock {
+    static LOCKS: Mutex<Option<HashMap<PathBuf, SessionLock>>> = Mutex::new(None);
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let locks = locks.get_or_insert_default();
+    locks.entry(path).or_default().clone()
 }
 
 impl SqliteStore {
@@ -75,6 +92,7 @@ impl SqliteStore {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
             .busy_timeout(Duration::from_secs(30));
+        let path = options.get_filename().to_path_buf();
         // Each connection carries its own page cache; sqlx's default of 10 is more than we need.
         let db = SqlitePoolOptions::new()
             .max_connections(3)
@@ -85,6 +103,7 @@ impl SqliteStore {
         Ok(Self {
             db,
             trust_new_identities,
+            session_lock: session_lock_for(&path),
         })
     }
 }
@@ -113,6 +132,10 @@ impl Store for SqliteStore {
             store: self.clone(),
             identity: IdentityType::Pni,
         }
+    }
+
+    fn session_lock(&self) -> SessionLock {
+        self.session_lock.clone()
     }
 
     /// Closes the pool, waiting for all connections to close.
