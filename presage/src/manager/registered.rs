@@ -119,13 +119,57 @@ impl ServiceCipherContext {
     }
 }
 
+/// What an identified websocket is opened for.
+///
+/// The server lets one websocket per device receive messages, and closes the one before with 4409
+/// when another is opened. Those that don't take part have to say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SocketPurpose {
+    /// Requests of our own only.
+    Requests,
+    /// [`Manager::receive_messages`], and requests.
+    Messages,
+}
+
+impl SocketPurpose {
+    /// Whether an open websocket, opened for `opened_for`, will do. `used` is whether its messages
+    /// are being read already.
+    fn is_served_by(self, opened_for: Self, used: bool) -> bool {
+        match self {
+            Self::Requests => true,
+            Self::Messages => opened_for == Self::Messages && !used,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct IdentifiedWebSocket {
+    socket: SignalWebSocket<websocket::Identified>,
+    purpose: SocketPurpose,
+}
+
+/// See Signal-Server's `WebsocketHeaders`, which takes only "true" for true.
+fn websocket_headers(
+    receive_stories: bool,
+    purpose: SocketPurpose,
+) -> [(&'static str, &'static str); 2] {
+    let value = |on: bool| if on { "true" } else { "false" };
+    [
+        ("X-Signal-Receive-Stories", value(receive_stories)),
+        (
+            "X-Signal-Disable-Messages",
+            value(purpose == SocketPurpose::Requests),
+        ),
+    ]
+}
+
 /// Manager state when the client is registered and can send and receive messages from Signal
 #[derive(Clone)]
 pub struct Registered {
     service_cipher_context: Arc<ServiceCipherContext>,
     pub(crate) identified_push_service: OnceLock<PushService>,
     pub(crate) unidentified_push_service: OnceLock<PushService>,
-    pub(crate) identified_websocket: Arc<Mutex<Option<SignalWebSocket<websocket::Identified>>>>,
+    pub(crate) identified_websocket: Arc<Mutex<Option<IdentifiedWebSocket>>>,
     pub(crate) unidentified_websocket: Arc<Mutex<Option<SignalWebSocket<websocket::Unidentified>>>>,
     pub(crate) unidentified_sender_certificate: Arc<Mutex<Option<SenderCertificate>>>,
     pub(crate) link_preview_client: OnceLock<reqwest::Client>,
@@ -300,25 +344,21 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Returns the current identified websocket, or creates a new one
     ///
-    /// A new one is created if the current websocket is closed, or if there is none yet.
+    /// A new one is created if the current websocket is closed or doesn't serve the purpose, or if
+    /// there is none yet.
     async fn identified_websocket(
         &self,
-        require_unused: bool,
+        purpose: SocketPurpose,
     ) -> Result<SignalWebSocket<websocket::Identified>, Error<S::Error>> {
         let mut identified_ws = self.state.identified_websocket.lock().await;
         match identified_ws
             .as_ref()
-            .filter(|ws| !ws.is_closed())
-            .filter(|ws| !(require_unused && ws.is_used()))
+            .filter(|ws| !ws.socket.is_closed())
+            .filter(|ws| purpose.is_served_by(ws.purpose, ws.socket.is_used()))
         {
-            Some(ws) => Ok(ws.clone()),
+            Some(ws) => Ok(ws.socket.clone()),
             None => {
-                let receive_stories = if self.settings().stories {
-                    "true"
-                } else {
-                    "false"
-                };
-                let headers = &[("X-Signal-Receive-Stories", receive_stories)];
+                let headers = &websocket_headers(self.settings().stories, purpose);
                 let ws = self
                     .identified_push_service()
                     .ws(
@@ -328,8 +368,11 @@ impl<S: Store> Manager<S, Registered> {
                         Some(self.credentials()),
                     )
                     .await?;
-                identified_ws.replace(ws.clone());
-                debug!("initialized identified websocket");
+                identified_ws.replace(IdentifiedWebSocket {
+                    socket: ws.clone(),
+                    purpose,
+                });
+                debug!(?purpose, "initialized identified websocket");
 
                 Ok(ws)
             }
@@ -380,7 +423,7 @@ impl<S: Store> Manager<S, Registered> {
             self.state.unidentified_sender_certificate.lock().await;
         if needs_renewal(unidentified_sender_certificate.as_ref()) {
             let sender_certificate = self
-                .identified_websocket(false)
+                .identified_websocket(SocketPurpose::Requests)
                 .await?
                 .get_uuid_only_sender_certificate()
                 .await?;
@@ -493,7 +536,7 @@ impl<S: Store> Manager<S, Registered> {
     ) -> Result<(), Error<S::Error>> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
-            self.identified_websocket(false).await?,
+            self.identified_websocket(SocketPurpose::Requests).await?,
             None,
         );
         account_manager
@@ -504,7 +547,11 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Fetches basic information on the registered device.
     pub async fn whoami(&self) -> Result<WhoAmIResponse, Error<S::Error>> {
-        Ok(self.identified_websocket(false).await?.whoami().await?)
+        Ok(self
+            .identified_websocket(SocketPurpose::Requests)
+            .await?
+            .whoami()
+            .await?)
     }
 
     pub fn device_id(&self) -> DeviceId {
@@ -562,7 +609,7 @@ impl<S: Store> Manager<S, Registered> {
     ) -> Result<Profile, Error<S::Error>> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
-            self.identified_websocket(false).await?,
+            self.identified_websocket(SocketPurpose::Requests).await?,
             Some(profile_key),
         );
 
@@ -585,7 +632,7 @@ impl<S: Store> Manager<S, Registered> {
         let aci = self.state.data.service_ids.aci();
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
-            self.identified_websocket(false).await?,
+            self.identified_websocket(SocketPurpose::Requests).await?,
             Some(self.state.data.profile_key),
         );
 
@@ -745,12 +792,14 @@ impl<S: Store> Manager<S, Registered> {
     /// until giving the ability for users to send messages. That way, all possible updates (sessions, profile keys, sender keys)
     /// are processed _before_ trying to encrypt and send messages, which might get rejected by recipients otherwise.
     ///
+    /// The server lets one manager per device do this at a time. Others can still send.
+    ///
     /// Returns a [futures::Stream] of messages to consume. Messages will also be stored by the implementation of the [Store].
     pub async fn receive_messages(
         &mut self,
     ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
         // NB: here, we initialise a *fresh* Signal websocket, which means any other use of the previous one will go into nirvana
-        let identified_websocket = self.identified_websocket(true).await?;
+        let identified_websocket = self.identified_websocket(SocketPurpose::Messages).await?;
 
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
@@ -1253,19 +1302,22 @@ impl<S: Store> Manager<S, Registered> {
                                         );
                                     }
 
-                                    let saved =
-                                        match state.manager.identified_websocket(false).await {
-                                            Ok(mut websocket) => {
-                                                save_message(
-                                                    &mut state.manager.store,
-                                                    &mut websocket,
-                                                    content.clone(),
-                                                    None,
-                                                )
-                                                .await
-                                            }
-                                            Err(error) => Err(error),
-                                        };
+                                    let saved = match state
+                                        .manager
+                                        .identified_websocket(SocketPurpose::Requests)
+                                        .await
+                                    {
+                                        Ok(mut websocket) => {
+                                            save_message(
+                                                &mut state.manager.store,
+                                                &mut websocket,
+                                                content.clone(),
+                                                None,
+                                            )
+                                            .await
+                                        }
+                                        Err(error) => Err(error),
+                                    };
                                     if let Err(error) = saved {
                                         error!(%error, "error saving message to store");
                                     }
@@ -1341,7 +1393,7 @@ impl<S: Store> Manager<S, Registered> {
     ) -> Result<Vec<(PhoneNumber, Option<ServiceId>)>, Error<S::Error>> {
         use libsignal_service::websocket::directory::LookupRequest;
 
-        let mut ws = self.identified_websocket(false).await?;
+        let mut ws = self.identified_websocket(SocketPurpose::Requests).await?;
 
         let lookup_request = LookupRequest {
             new_e164s: phone_numbers
@@ -1422,7 +1474,7 @@ impl<S: Store> Manager<S, Registered> {
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
         // Reconnecting could fail after the message has gone out.
-        let mut identified_websocket = self.identified_websocket(false).await?;
+        let mut identified_websocket = self.identified_websocket(SocketPurpose::Requests).await?;
 
         sender
             .send_message(
@@ -1649,7 +1701,7 @@ impl<S: Store> Manager<S, Registered> {
         }
 
         // Reconnecting could fail after the message has gone out to some.
-        let mut identified_websocket = self.identified_websocket(false).await?;
+        let mut identified_websocket = self.identified_websocket(SocketPurpose::Requests).await?;
 
         let online_only = false;
         let results = sender
@@ -2080,7 +2132,7 @@ impl<S: Store> Manager<S, Registered> {
             body: ContentBody::SynchronizeMessage(sync_message),
         };
 
-        let mut identified_websocket = self.identified_websocket(false).await?;
+        let mut identified_websocket = self.identified_websocket(SocketPurpose::Requests).await?;
         save_message(
             &mut self.store,
             &mut identified_websocket,
@@ -2094,7 +2146,7 @@ impl<S: Store> Manager<S, Registered> {
     /// Fetches short-lived TURN credentials for 1:1 calls.
     pub async fn calling_relays(&self) -> Result<Vec<TurnServer>, Error<S::Error>> {
         Ok(self
-            .identified_websocket(false)
+            .identified_websocket(SocketPurpose::Requests)
             .await?
             .get_calling_relays()
             .await?)
@@ -2106,7 +2158,7 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Creates a new message sender.
     async fn new_message_sender(&self) -> Result<MessageSender<S::AciStore>, Error<S::Error>> {
-        let identified_websocket = self.identified_websocket(false).await?;
+        let identified_websocket = self.identified_websocket(SocketPurpose::Requests).await?;
         let unidentified_websocket = self.unidentified_websocket().await?;
 
         let aci_protocol_store = self.store.aci_protocol_store();
@@ -2189,7 +2241,7 @@ impl<S: Store> Manager<S, Registered> {
         let credentials = self.credentials();
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
-            self.identified_websocket(false).await?,
+            self.identified_websocket(SocketPurpose::Requests).await?,
             Some(self.state.data.profile_key),
         );
 
@@ -2223,7 +2275,7 @@ impl<S: Store> Manager<S, Registered> {
         if self.registration_type() != RegistrationType::Primary {
             return Err(Error::NotPrimaryDevice);
         }
-        self.identified_websocket(false)
+        self.identified_websocket(SocketPurpose::Requests)
             .await?
             .unlink_device(device_id.try_into().map_err(|_| Error::InvalidDeviceId)?)
             .await?;
@@ -2235,7 +2287,7 @@ impl<S: Store> Manager<S, Registered> {
         let aci_protocol_store = self.store.aci_protocol_store();
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
-            self.identified_websocket(false).await?,
+            self.identified_websocket(SocketPurpose::Requests).await?,
             Some(self.state.data.profile_key),
         );
 
@@ -2247,7 +2299,7 @@ impl<S: Store> Manager<S, Registered> {
         if self.registration_type() == RegistrationType::Primary {
             return Err(Error::NotSecondaryDevice);
         }
-        self.identified_websocket(false)
+        self.identified_websocket(SocketPurpose::Requests)
             .await?
             .unlink_device(self.device_id())
             .await?;
@@ -2260,7 +2312,7 @@ impl<S: Store> Manager<S, Registered> {
         let aci_protocol_store = self.store.aci_protocol_store();
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
-            self.identified_websocket(false).await?,
+            self.identified_websocket(SocketPurpose::Requests).await?,
             Some(self.state.data.profile_key),
         );
         account_manager
@@ -2733,7 +2785,10 @@ impl<S: Store> StreamState<S> {
     }
 
     async fn reconnect_identified_websocket(&mut self) -> Result<(), Error<S::Error>> {
-        let ws = self.manager.identified_websocket(true).await?;
+        let ws = self
+            .manager
+            .identified_websocket(SocketPurpose::Messages)
+            .await?;
         self.message_sender = self.manager.new_message_sender().await?;
         self.encrypted_messages = Box::pin(MessagePipe::from_socket(ws).stream());
         // The new socket drains its own queue first.
@@ -3604,6 +3659,44 @@ mod tests {
             sync_request_to_answer(RegistrationType::Primary, &other),
             None
         );
+    }
+
+    #[test]
+    fn only_the_receiving_websocket_takes_messages() {
+        let disable_messages = |purpose| {
+            let headers = websocket_headers(false, purpose);
+            let mut values = headers
+                .iter()
+                .filter(|(name, _)| *name == "X-Signal-Disable-Messages")
+                .map(|(_, value)| *value);
+            let value = values.next();
+            assert_eq!(values.next(), None);
+            value
+        };
+        // The server compares with "true", and takes anything else for false.
+        assert_eq!(disable_messages(SocketPurpose::Requests), Some("true"));
+        assert_ne!(disable_messages(SocketPurpose::Messages), Some("true"));
+    }
+
+    #[test]
+    fn the_stories_header_follows_the_setting() {
+        for (stories, value) in [(true, "true"), (false, "false")] {
+            for purpose in [SocketPurpose::Requests, SocketPurpose::Messages] {
+                assert!(websocket_headers(stories, purpose)
+                    .contains(&("X-Signal-Receive-Stories", value)));
+            }
+        }
+    }
+
+    #[test]
+    fn messages_are_not_awaited_on_a_websocket_that_gets_none() {
+        use SocketPurpose::{Messages, Requests};
+        assert!(Requests.is_served_by(Requests, false));
+        assert!(Requests.is_served_by(Messages, false));
+        assert!(Requests.is_served_by(Messages, true));
+        assert!(Messages.is_served_by(Messages, false));
+        assert!(!Messages.is_served_by(Messages, true));
+        assert!(!Messages.is_served_by(Requests, false));
     }
 
     fn group_results<const N: usize>(
