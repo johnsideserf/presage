@@ -149,6 +149,9 @@ pub struct Registered {
     pub(crate) settings: Arc<RwLock<Settings>>,
 
     pub(crate) data: Arc<RegistrationData>,
+    /// Our profile key, which the primary may change after linking ([`Manager::set_profile_key`]);
+    /// `data`'s is the one it was linked with.
+    pub(crate) profile_key: Arc<RwLock<ProfileKey>>,
 }
 
 impl fmt::Debug for Registered {
@@ -167,7 +170,31 @@ impl Registered {
             unidentified_sender_certificate: Default::default(),
             link_preview_client: Default::default(),
             settings: Default::default(),
+            profile_key: Arc::new(RwLock::new(data.profile_key)),
             data: Arc::new(data),
+        }
+    }
+
+    /// Our profile key, as it is now.
+    pub(crate) fn profile_key(&self) -> ProfileKey {
+        *self.profile_key.read().expect("profile key lock poisoned")
+    }
+
+    /// Returns whether it was new.
+    fn replace_profile_key(&self, key: ProfileKey) -> bool {
+        let mut current = self.profile_key.write().expect("profile key lock poisoned");
+        let is_new = current.get_bytes() != key.get_bytes();
+        *current = key;
+        is_new
+    }
+
+    /// Puts our profile key on a data message, for its recipients to see our profile.
+    fn stamp_profile_key(&self, content_body: &mut ContentBody) {
+        if let ContentBody::DataMessage(message) = content_body {
+            message
+                .profile_key
+                .get_or_insert(self.profile_key().get_bytes().to_vec());
+            message.required_protocol_version = Some(0);
         }
     }
 
@@ -292,6 +319,28 @@ impl<S: Store> Manager<S, Registered> {
     /// Returns a handle on the [RegistrationData].
     pub fn registration_data(&self) -> &RegistrationData {
         &self.state.data
+    }
+
+    /// Our profile key, as it is now; [`Self::registration_data`]'s is the one this manager was
+    /// loaded with.
+    pub fn profile_key(&self) -> ProfileKey {
+        self.state.profile_key()
+    }
+
+    /// Takes a new profile key of ours, and saves it. Returns whether it was new.
+    ///
+    /// The primary device makes one when the user blocks someone, say. A linked device takes it
+    /// from the storage service only, as Signal's apps do: a message that arrives late has an old
+    /// one. Another manager on the same store learns it with [`Self::reload_profile_key`].
+    pub async fn set_profile_key(&mut self, key: ProfileKey) -> Result<bool, Error<S::Error>> {
+        Ok(save_profile_key(&mut self.store, &self.state, key).await?)
+    }
+
+    /// Takes the profile key that another manager on the same store has saved. Returns whether it
+    /// was new.
+    pub async fn reload_profile_key(&self) -> Result<bool, Error<S::Error>> {
+        let saved = self.store.load_registration_data().await?;
+        Ok(saved.is_some_and(|data| self.state.replace_profile_key(data.profile_key)))
     }
 
     /// Returns a clone of a cached push service (with credentials).
@@ -497,7 +546,7 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Fetches the profile (name, about, status emoji) of the registered user.
     pub async fn retrieve_profile(&mut self) -> Result<Profile, Error<S::Error>> {
-        self.retrieve_profile_by_uuid(self.state.data.service_ids.aci, self.state.data.profile_key)
+        self.retrieve_profile_by_uuid(self.state.data.service_ids.aci, self.state.profile_key())
             .await
     }
 
@@ -570,7 +619,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
             self.identified_websocket(SocketPurpose::Requests).await?,
-            Some(self.state.data.profile_key),
+            Some(self.state.profile_key()),
         );
 
         account_manager
@@ -588,7 +637,7 @@ impl<S: Store> Manager<S, Registered> {
         let profile = account_manager.retrieve_profile(aci).await?;
         let _ = self
             .store
-            .save_profile(aci.into(), self.state.data.profile_key, profile, Utc::now())
+            .save_profile(aci.into(), self.state.profile_key(), profile, Utc::now())
             .await;
 
         Ok(())
@@ -718,7 +767,7 @@ impl<S: Store> Manager<S, Registered> {
             &mut self.store.clone(),
             self.identified_push_service(),
             &mut groups_manager,
-            &self.state.settings,
+            &self.state,
         )
         .await
     }
@@ -1108,7 +1157,7 @@ impl<S: Store> Manager<S, Registered> {
                                                 &mut state.manager.store,
                                                 state.manager.state.identified_push_service(),
                                                 &mut state.groups_manager,
-                                                &state.manager.state.settings,
+                                                &state.manager.state,
                                             )
                                             .await
                                             {
@@ -1395,13 +1444,7 @@ impl<S: Store> Manager<S, Registered> {
             .unidentified_access(&recipient, &sender_certificate)
             .await?;
 
-        // we need to put our profile key in DataMessage
-        if let ContentBody::DataMessage(message) = &mut content_body {
-            message
-                .profile_key
-                .get_or_insert(self.state.data.profile_key().get_bytes().to_vec());
-            message.required_protocol_version = Some(0);
-        }
+        self.state.stamp_profile_key(&mut content_body);
 
         let full_body = self
             .attach_long_text(&mut sender, &mut content_body)
@@ -2180,7 +2223,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
             self.identified_websocket(SocketPurpose::Requests).await?,
-            Some(self.state.data.profile_key),
+            Some(self.state.profile_key()),
         );
 
         account_manager
@@ -2226,7 +2269,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
             self.identified_websocket(SocketPurpose::Requests).await?,
-            Some(self.state.data.profile_key),
+            Some(self.state.profile_key()),
         );
 
         Ok(account_manager.linked_devices(&aci_protocol_store).await?)
@@ -2251,7 +2294,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
             self.identified_websocket(SocketPurpose::Requests).await?,
-            Some(self.state.data.profile_key),
+            Some(self.state.profile_key()),
         );
         account_manager
             .update_device_name(
@@ -2334,11 +2377,35 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
     }
 }
 
+async fn save_profile_key<S: Store>(
+    store: &mut S,
+    state: &Registered,
+    key: ProfileKey,
+) -> Result<bool, S::Error> {
+    if state.profile_key().get_bytes() == key.get_bytes() {
+        return Ok(false);
+    }
+    let mut data = (*state.data).clone();
+    data.profile_key = key;
+    store.save_registration_data(&data).await?;
+    info!("our profile key has changed");
+    Ok(state.replace_profile_key(key))
+}
+
+/// The account's profile key, if this device is to take it: the primary makes the keys, so it
+/// takes none.
+fn profile_key_from_primary(state: &Registered, key: &[u8]) -> Option<ProfileKey> {
+    if state.registration_type() == RegistrationType::Primary {
+        return None;
+    }
+    Some(ProfileKey::create(key.try_into().ok()?))
+}
+
 async fn sync_from_storage_service<S: Store>(
     store: &mut S,
     push_service: PushService,
     groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
-    settings: &RwLock<Settings>,
+    state: &Registered,
 ) -> Result<(), Error<S::Error>> {
     const READ_CHUNK: usize = 100;
 
@@ -2375,7 +2442,7 @@ async fn sync_from_storage_service<S: Store>(
         for record in records {
             match record.record {
                 Some(storage_record::Record::Account(record)) => {
-                    if let Err(error) = super::settings::update_settings(store, settings, |s| {
+                    if let Err(error) = super::settings::update_settings(store, &state.settings, |s| {
                         s.apply_account_record(&record);
                         debug!(settings = ?s, "applying settings from the storage service account record");
                     })
@@ -2383,16 +2450,25 @@ async fn sync_from_storage_service<S: Store>(
                     {
                         error!(%error, "failed to store settings");
                     }
+                    if let Some(key) = profile_key_from_primary(state, &record.profile_key) {
+                        if let Err(error) = save_profile_key(store, state, key).await {
+                            error!(%error, "failed to store our new profile key");
+                        }
+                    }
                 }
                 Some(storage_record::Record::Contact(record)) => {
                     match save_contact_record(store, &record).await {
                         Ok(true) => contacts += 1,
                         Ok(false) => {}
-                        Err(error) => warn!(%error, "failed to save contact from the storage service"),
+                        Err(error) => {
+                            warn!(%error, "failed to save contact from the storage service")
+                        }
                     }
                 }
                 Some(storage_record::Record::GroupV2(record)) => {
-                    if let Ok(master_key) = GroupMasterKeyBytes::try_from(record.master_key.as_slice()) {
+                    if let Ok(master_key) =
+                        GroupMasterKeyBytes::try_from(record.master_key.as_slice())
+                    {
                         if let Err(error) = store
                             .set_blocked(&Thread::Group(master_key), record.blocked)
                             .await
@@ -3371,6 +3447,45 @@ mod tests {
                 server_guid: None,
             },
         )
+    }
+
+    const NEW_KEY: [u8; 32] = [8; 32];
+
+    fn linked_device() -> Registered {
+        Registered::with_data(registration(Some(2), Some("desktop")))
+    }
+
+    #[test]
+    fn messages_carry_our_current_profile_key() {
+        let state = linked_device();
+        let stamped = |message: DataMessage| {
+            let mut body = message.into();
+            state.stamp_profile_key(&mut body);
+            let ContentBody::DataMessage(message) = body else {
+                unreachable!()
+            };
+            message.profile_key
+        };
+        assert_eq!(stamped(DataMessage::default()), Some(vec![7; 32]));
+        *state.profile_key.write().unwrap() = ProfileKey::create(NEW_KEY);
+        assert_eq!(stamped(DataMessage::default()), Some(NEW_KEY.to_vec()));
+        let own = DataMessage {
+            profile_key: Some(vec![9; 32]),
+            ..Default::default()
+        };
+        assert_eq!(stamped(own), Some(vec![9; 32]));
+    }
+
+    #[test]
+    fn a_linked_device_takes_the_primarys_profile_key() {
+        let taken = |state: &Registered, key: &[u8]| {
+            profile_key_from_primary(state, key).map(|key| key.get_bytes())
+        };
+        assert_eq!(taken(&linked_device(), &NEW_KEY), Some(NEW_KEY));
+        assert_eq!(taken(&linked_device(), &[]), None);
+        assert_eq!(taken(&linked_device(), &[8; 31]), None);
+        let primary = Registered::with_data(registration(Some(1), None));
+        assert_eq!(taken(&primary, &NEW_KEY), None);
     }
 
     fn sync_request() -> SyncMessage {
