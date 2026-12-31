@@ -266,6 +266,32 @@ impl Registered {
     }
 }
 
+/// What the server makes of this device's credentials. See [`Manager::device_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceStatus {
+    /// It takes them.
+    Linked,
+    /// There is no such device any more: it was removed on the primary, or the account is gone.
+    Unlinked,
+    /// It wants a newer version of the client.
+    Outdated,
+}
+
+impl DeviceStatus {
+    /// `None` if the answer to an authenticated request doesn't tell. `from_signal` is whether it
+    /// has the header that Signal-Server puts on each: what is in front of the server refuses
+    /// requests too, which says nothing about the device.
+    fn from_answer(status: u16, from_signal: bool) -> Option<Self> {
+        match status {
+            _ if !from_signal => None,
+            200 => Some(Self::Linked),
+            401 => Some(Self::Unlinked),
+            499 => Some(Self::Outdated),
+            _ => None,
+        }
+    }
+}
+
 /// Registration data like device name, and credentials to connect to Signal
 #[derive(Serialize, Deserialize, Clone)]
 pub struct RegistrationData {
@@ -603,6 +629,29 @@ impl<S: Store> Manager<S, Registered> {
 
     pub fn device_id(&self) -> DeviceId {
         self.state.device_id()
+    }
+
+    /// Asks the server whether this device is still linked, for when it can't connect. `None` if
+    /// the answer doesn't tell.
+    ///
+    /// The error of a refused websocket isn't enough: it lacks the headers, which Signal's own
+    /// apps look at before they believe it (libsignal's `connection_confirmation_header`).
+    pub async fn device_status(&self) -> Result<Option<DeviceStatus>, Error<S::Error>> {
+        let response = self
+            .identified_push_service()
+            .request(
+                reqwest::Method::GET,
+                Endpoint::service("/v1/accounts/whoami"),
+                HttpAuthOverride::NoOverride,
+            )?
+            .send()
+            .await
+            .map_err(ServiceError::from)?;
+        let from_signal = response.headers().contains_key("x-signal-timestamp");
+        Ok(DeviceStatus::from_answer(
+            response.status().as_u16(),
+            from_signal,
+        ))
     }
 
     /// Fetches the profile (name, about, status emoji) of the registered user.
@@ -3604,6 +3653,33 @@ mod tests {
                 server_guid: None,
             },
         )
+    }
+
+    #[test]
+    fn only_signals_own_401_proves_that_the_device_is_unlinked() {
+        use DeviceStatus::{Linked, Outdated, Unlinked};
+        for (status, expected) in [
+            (200, Some(Linked)),
+            (401, Some(Unlinked)),
+            (499, Some(Outdated)),
+            // `AccountAuthenticator` answers an authenticated request with 401 only.
+            (403, None),
+            (404, None),
+            (407, None),
+            (429, None),
+            (498, None),
+            (500, None),
+            (502, None),
+            (503, None),
+            (508, None),
+        ] {
+            assert_eq!(
+                DeviceStatus::from_answer(status, true),
+                expected,
+                "{status}"
+            );
+            assert_eq!(DeviceStatus::from_answer(status, false), None, "{status}");
+        }
     }
 
     const NEW_KEY: [u8; 32] = [8; 32];
