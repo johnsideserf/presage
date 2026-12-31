@@ -64,7 +64,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
-use crate::model::contacts::Contact;
+use crate::model::contacts::{Contact, INITIAL_EXPIRE_TIMER_VERSION};
 use crate::model::previews;
 use crate::model::settings::Settings;
 use crate::model::stories::Story;
@@ -1805,19 +1805,9 @@ impl<S: Store> Manager<S, Registered> {
         thread: &Thread,
         content_body: &mut ContentBody,
     ) -> Result<(), S::Error> {
-        if let ContentBody::DataMessage(DataMessage {
-            expire_timer: ref mut timer,
-            expire_timer_version: ref mut version,
-            ..
-        }) = content_body
-        {
-            let store_expire_timer = self.store.expire_timer(thread).await?;
-            if timer.is_none() {
-                *timer = store_expire_timer.and_then(|(t, _)| if t == 0 { None } else { Some(t) });
-                *version = Some(store_expire_timer.map(|(_, v)| v).unwrap_or_default());
-            } else {
-                *version = Some(store_expire_timer.map(|(_, v)| v).unwrap_or_default() + 1);
-            }
+        if let ContentBody::DataMessage(message) = content_body {
+            let stored = self.store.expire_timer(thread).await?;
+            stamp_expire_timer(message, stored);
         }
         Ok(())
     }
@@ -2422,6 +2412,40 @@ fn data_message_mut(body: &mut ContentBody) -> Option<&mut DataMessage> {
     }
 }
 
+/// Signal's apps drop a timer with this version. (Without any version, Signal-Android takes it.)
+const UNKNOWN_EXPIRE_TIMER_VERSION: u32 = 0;
+
+/// Puts the chat's timer, `stored` as `(timer, version)`, on a message that has none. A message
+/// with a timer sets it, for which it needs the next version.
+fn stamp_expire_timer(message: &mut DataMessage, stored: Option<(u32, u32)>) {
+    if message.expire_timer.is_some() {
+        let current = stored.map_or(INITIAL_EXPIRE_TIMER_VERSION, |(_, version)| version);
+        message.expire_timer_version = Some(current.saturating_add(1));
+        return;
+    }
+    (message.expire_timer, message.expire_timer_version) = match stored {
+        // Never heard of a timer, which doesn't mean that there is none: the storage service
+        // doesn't have it. An earlier presage stored this as version 2. That can't be a timer that
+        // was turned off, since turning it on came first and made it 2.
+        None | Some((0, ..=2)) => (None, Some(UNKNOWN_EXPIRE_TIMER_VERSION)),
+        Some((0, version)) => (None, Some(version)),
+        Some((timer, version)) => (Some(timer), Some(version)),
+    };
+}
+
+/// The timer and its version for a contact that is saved on the first message we see from them.
+/// Only their own chat's counts, not that of a group, or of a chat that we wrote in from another
+/// device.
+fn first_expire_timer(thread: &Thread, sender: ServiceId, message: &DataMessage) -> (u32, u32) {
+    let version = message
+        .expire_timer_version
+        .unwrap_or(INITIAL_EXPIRE_TIMER_VERSION);
+    if *thread != Thread::Contact(sender) || version == UNKNOWN_EXPIRE_TIMER_VERSION {
+        return (0, INITIAL_EXPIRE_TIMER_VERSION);
+    }
+    (message.expire_timer.unwrap_or_default(), version)
+}
+
 fn strip_long_text_attachments(data_message: &mut DataMessage) {
     data_message
         .attachments
@@ -2979,12 +3003,12 @@ async fn save_message<S: Store>(
                 // NOTE: this needs to happen in the background!
                 let store_inner = store.clone();
                 let websocket_inner = identified_websocket.clone();
-                let data_message_inner = data_message.clone();
+                let expire_timer = first_expire_timer(&thread, sender, data_message);
                 tokio::spawn(async move {
                     if let Err(error) = upsert_contact_from_profile(
                         store_inner,
                         websocket_inner,
-                        &data_message_inner,
+                        expire_timer,
                         sender,
                         profile_key,
                     )
@@ -2998,7 +3022,9 @@ async fn save_message<S: Store>(
             // Note: The expire timer fields of data messages are only for contacts.
             // Expire timers are handled for groups via upsert_group due to a revision change.
             if let Thread::Contact(_) = thread {
-                let version = data_message.expire_timer_version.unwrap_or(1);
+                let version = data_message
+                    .expire_timer_version
+                    .unwrap_or(INITIAL_EXPIRE_TIMER_VERSION);
                 store
                     .update_expire_timer(
                         &thread,
@@ -3224,7 +3250,7 @@ async fn save_story<S: Store>(
 async fn upsert_contact_from_profile<S: Store>(
     mut store: S,
     mut identified_websocket: SignalWebSocket<websocket::Identified>,
-    data_message: &DataMessage,
+    (expire_timer, expire_timer_version): (u32, u32),
     sender: ServiceId,
     profile_key: ProfileKey,
 ) -> Result<(), Error<<S as Store>::Error>> {
@@ -3251,7 +3277,8 @@ async fn upsert_contact_from_profile<S: Store>(
                 .await?;
             store.upsert_profile_key(&sender_uuid, profile_key).await?;
 
-            match existing {
+            // Read again: their timer may have changed while the profile was fetched.
+            match store.contact_by_id(&sender).await? {
                 Some(mut contact) => {
                     // Known contact: only record the (new) profile key.
                     if contact.profile_key != profile_key.bytes {
@@ -3268,8 +3295,8 @@ async fn upsert_contact_from_profile<S: Store>(
                         phone_number: None,
                         name: String::new(),
                         profile_key: profile_key.bytes.to_vec(),
-                        expire_timer: data_message.expire_timer.unwrap_or_default(),
-                        expire_timer_version: data_message.expire_timer_version.unwrap_or(1),
+                        expire_timer,
+                        expire_timer_version,
                         inbox_position: 0,
                         avatar: None,
                         verified: Verified::default(),
@@ -3697,6 +3724,79 @@ mod tests {
         assert!(Messages.is_served_by(Messages, false));
         assert!(!Messages.is_served_by(Messages, true));
         assert!(!Messages.is_served_by(Requests, false));
+    }
+
+    fn with_timer(expire_timer: Option<u32>, expire_timer_version: Option<u32>) -> DataMessage {
+        DataMessage {
+            expire_timer,
+            expire_timer_version,
+            ..Default::default()
+        }
+    }
+
+    fn stamped(timer: Option<u32>, stored: Option<(u32, u32)>) -> (Option<u32>, Option<u32>) {
+        let mut message = with_timer(timer, None);
+        stamp_expire_timer(&mut message, stored);
+        (message.expire_timer, message.expire_timer_version)
+    }
+
+    /// Whether the message changes the timer of someone who has `theirs`, in Signal-Android's
+    /// `DataMessageProcessor.handlePossibleExpirationUpdate`.
+    fn changes_timer(
+        (timer, version): (Option<u32>, Option<u32>),
+        (their_timer, their_version): (u32, u32),
+    ) -> bool {
+        timer.unwrap_or_default() != their_timer && version.is_none_or(|v| v >= their_version)
+    }
+
+    #[test]
+    fn a_timer_that_we_do_not_know_stays_on() {
+        // Nothing stored, a contact that no timer came for, and one stored by an earlier presage.
+        for stored in [None, Some((0, 1)), Some((0, 2))] {
+            let sent = stamped(None, stored);
+            assert_eq!(sent, (None, Some(0)), "{stored:?}");
+            for theirs in [(3600, 1), (3600, 2), (3600, 5)] {
+                assert!(!changes_timer(sent, theirs), "{stored:?} {theirs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_known_timer_goes_on_messages_with_its_version() {
+        assert_eq!(stamped(None, Some((3600, 2))), (Some(3600), Some(2)));
+        assert_eq!(stamped(None, Some((0, 3))), (None, Some(3)));
+    }
+
+    #[test]
+    fn setting_a_timer_takes_the_next_version() {
+        assert_eq!(stamped(Some(60), None), (Some(60), Some(2)));
+        assert_eq!(stamped(Some(60), Some((0, 1))), (Some(60), Some(2)));
+        assert_eq!(stamped(Some(0), Some((3600, 5))), (Some(0), Some(6)));
+        let last = u32::MAX;
+        assert_eq!(stamped(Some(60), Some((0, last))), (Some(60), Some(last)));
+    }
+
+    #[test]
+    fn a_new_contact_starts_with_the_timer_of_their_own_chat_only() {
+        let sender = ServiceId::from(Aci::from(OTHER));
+        let message = with_timer(Some(3600), Some(4));
+        let first = |thread| first_expire_timer(&thread, sender, &message);
+        assert_eq!(first(Thread::Contact(sender)), (3600, 4));
+        assert_eq!(first(Thread::Group([1; 32])), (0, 1));
+        // A message of our own, from another device.
+        assert_eq!(first(Thread::Contact(Aci::from(OWN).into())), (0, 1));
+    }
+
+    #[test]
+    fn the_first_message_of_a_contact_may_lack_a_timer_version() {
+        let sender = ServiceId::from(Aci::from(OTHER));
+        let first = |timer, version| {
+            let message = with_timer(timer, version);
+            first_expire_timer(&Thread::Contact(sender), sender, &message)
+        };
+        assert_eq!(first(None, None), (0, 1));
+        assert_eq!(first(Some(3600), None), (3600, 1));
+        assert_eq!(first(Some(3600), Some(0)), (0, 1));
     }
 
     fn group_results<const N: usize>(
