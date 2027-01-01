@@ -17,6 +17,7 @@ use libsignal_service::{
     configuration::{Endpoint, ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
+    envelope::Envelope,
     groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, ServiceError, Uuid},
@@ -37,7 +38,6 @@ use libsignal_service::{
     provisioning::ProvisioningError,
     push_service::{HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
     sender::{AttachmentSpec, AttachmentUploadError, SendMessageResult},
-    session_lock::SessionLock,
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
     utils::TryIntoE164,
@@ -97,7 +97,6 @@ struct ServiceCipherContext {
     trust_roots: Vec<PublicKey>,
     aci_address: ProtocolAddress,
     pni_address: ProtocolAddress,
-    session_lock: SessionLock,
 }
 
 impl ServiceCipherContext {
@@ -114,7 +113,6 @@ impl ServiceCipherContext {
                 data.service_ids.pni().service_id_string(),
                 device_id,
             ),
-            session_lock: SessionLock::default(),
         }
     }
 }
@@ -845,38 +843,7 @@ impl<S: Store> Manager<S, Registered> {
                 loop {
                     match state.encrypted_messages.next().await {
                         Some(Ok(Incoming::Envelope { envelope, ack })) => {
-                            let envelope = {
-                                // the permit is released at the end of the block (impl Drop)
-                                match envelope.parse_destination_service_id() {
-                                    None => {
-                                        warn!("Message has no destination service ID, dropping.");
-                                        ack.ack();
-                                        continue;
-                                    }
-                                    Some(ServiceId::Aci(_)) => {
-                                        state
-                                            .manager
-                                            .new_service_cipher_aci()
-                                            .open_envelope(envelope, &mut rand::rng())
-                                            .await
-                                    }
-                                    Some(ServiceId::Pni(pni)) => {
-                                        if pni == state.manager.state.data.service_ids.pni()
-                                            && envelope.parse_source_service_id().is_none()
-                                        {
-                                            warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
-                                            ack.ack();
-                                            continue;
-                                        }
-                                        state
-                                            .manager
-                                            .new_service_cipher_pni()
-                                            .open_envelope(envelope, &mut rng())
-                                            .await
-                                    }
-                                }
-                            };
-                            match envelope {
+                            match state.manager.open_envelope(envelope).await {
                                 Ok(Some(mut content)) => {
                                     // Sync messages are only valid from our own account; this
                                     // runs before any of them is handled below.
@@ -1338,6 +1305,7 @@ impl<S: Store> Manager<S, Registered> {
                                     }
                                 }
                             }
+                            // Also what was dropped, or the server delivers it again.
                             ack.ack();
                         }
                         Some(Ok(Incoming::QueueEmpty)) => {
@@ -1383,6 +1351,34 @@ impl<S: Store> Manager<S, Registered> {
             // if the future resolves *anything* the stream will end.
             incoming_messages_stream.take_until(refresh_registration_task),
         ))
+    }
+
+    /// Decrypts an envelope, as [`Self::receive_messages`] does with each, and updates the sessions.
+    ///
+    /// Returns `None` if there is nothing in it for us.
+    pub async fn open_envelope(&self, envelope: Envelope) -> Result<Option<Content>, ServiceError> {
+        match envelope.parse_destination_service_id() {
+            None => {
+                warn!("Message has no destination service ID, dropping.");
+                Ok(None)
+            }
+            Some(ServiceId::Aci(_)) => {
+                self.new_service_cipher_aci()
+                    .open_envelope(envelope, &mut rng())
+                    .await
+            }
+            Some(ServiceId::Pni(pni)) => {
+                if pni == self.state.data.service_ids.pni()
+                    && envelope.parse_source_service_id().is_none()
+                {
+                    warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
+                    return Ok(None);
+                }
+                self.new_service_cipher_pni()
+                    .open_envelope(envelope, &mut rng())
+                    .await
+            }
+        }
     }
 
     /// Uses Signal's SGX contact discovery service to resolve a phone number to its matching account identity
@@ -1815,6 +1811,8 @@ impl<S: Store> Manager<S, Registered> {
     /// Clears all sessions established with [recipient](ServiceId).
     pub async fn clear_sessions(&self, recipient: &ServiceId) -> Result<(), Error<S::Error>> {
         use libsignal_service::session_store::SessionStoreExt;
+        let lock = self.store.session_lock();
+        let _step = lock.step().await;
         self.store
             .aci_protocol_store()
             .delete_all_sessions(recipient)
@@ -1998,6 +1996,8 @@ impl<S: Store> Manager<S, Registered> {
         // Note that the "get_sub_device_sessions" does not include the main device, therefore add it.
         // Note that deleting the session is not equivalent to archiving:
         // If we deleted the session, we would also delete the information on the list of devices the peer has, failing message sending.
+        let lock = self.store.session_lock();
+        let step = lock.step().await;
         for device in store
             .get_sub_device_sessions(recipient)
             .await?
@@ -2014,6 +2014,8 @@ impl<S: Store> Manager<S, Registered> {
                 store.store_session(&address, &session).await?;
             }
         }
+        // Sending takes the lock itself.
+        drop(step);
 
         // TODO: Signal Android also deletes entries in some sender_key_shared table; we don't have such a table yet.
         // Does not seem necessary though.
@@ -2180,7 +2182,7 @@ impl<S: Store> Manager<S, Registered> {
             context.trust_roots.clone(),
             context.aci_address.clone(),
         )
-        .with_session_lock(context.session_lock.clone())
+        .with_session_lock(self.store.session_lock())
     }
 
     fn new_service_cipher_pni(&self) -> ServiceCipher<S::PniStore> {
@@ -2190,7 +2192,7 @@ impl<S: Store> Manager<S, Registered> {
             context.trust_roots.clone(),
             context.pni_address.clone(),
         )
-        .with_session_lock(context.session_lock.clone())
+        .with_session_lock(self.store.session_lock())
     }
 
     /// Returns the title of a thread (contact or group).

@@ -35,5 +35,6 @@ uuid = "1.12.0"
 libsqlite3-sys = { version = ">=0.36.0, <0.41.0", features = [] }
 
 [dev-dependencies]
-tokio = { version = "1.48.0", features = ["rt", "macros"] }
+tempfile = "3"
+tokio = { version = "1.48.0", features = ["rt", "macros", "time"] }
 rand = "0.9"
