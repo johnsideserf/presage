@@ -753,6 +753,47 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
+    /// Changes the about text and the about emoji of the registered user, each only if given. An
+    /// empty one clears it. Everything else in the profile stays as it is.
+    ///
+    /// Fails without changing anything if the current profile can't be read completely. The
+    /// stored profile isn't updated. Call [`Self::send_profile_changed`] afterwards.
+    pub async fn update_about(
+        &mut self,
+        about: Option<String>,
+        emoji: Option<String>,
+    ) -> Result<(), Error<S::Error>> {
+        let server_public_params = self
+            .state
+            .service_configuration()
+            .zkgroup_server_public_params;
+        let mut account_manager = AccountManager::new(
+            self.identified_push_service(),
+            self.identified_websocket(SocketPurpose::Requests).await?,
+            Some(self.state.profile_key()),
+        );
+        account_manager
+            .update_about(
+                self.state.data.service_ids.aci(),
+                about,
+                emoji,
+                &server_public_params,
+                &mut rand::rng(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Tells our other devices to fetch our profile again.
+    pub async fn send_profile_changed(&mut self) -> Result<(), Error<S::Error>> {
+        // `send_message` to ourselves would send it twice.
+        self.new_message_sender()
+            .await?
+            .send_sync_message(profile_changed_message())
+            .await?;
+        Ok(())
+    }
+
     pub async fn retrieve_group_avatar(
         &mut self,
         context: GroupContextV2,
@@ -2558,6 +2599,15 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
     }
 }
 
+fn profile_changed_message() -> SyncMessage {
+    SyncMessage {
+        content: Some(SyncContent::FetchLatest(sync_message::FetchLatest {
+            r#type: Some(sync_message::fetch_latest::Type::LocalProfile.into()),
+        })),
+        ..SyncMessage::with_padding(&mut rng())
+    }
+}
+
 async fn save_profile_key<S: Store>(
     store: &mut S,
     state: &Registered,
@@ -3712,6 +3762,19 @@ mod tests {
                 server_guid: None,
             },
         )
+    }
+
+    #[test]
+    fn a_changed_profile_is_one_for_our_devices_to_fetch() {
+        let SyncMessage {
+            content: Some(SyncContent::FetchLatest(fetch)),
+            ..
+        } = profile_changed_message()
+        else {
+            panic!("not a fetch message");
+        };
+        // 1 in SignalService.proto; 2 would have them read the storage service.
+        assert_eq!(fetch.r#type, Some(1));
     }
 
     #[test]
