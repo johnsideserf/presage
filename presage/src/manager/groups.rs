@@ -38,6 +38,8 @@ pub enum GroupEdit {
     Title(#[debug(skip)] String),
     /// Of disappearing messages, in seconds. 0 turns them off.
     Timer(u32),
+    /// Ends our own membership, and nobody else's.
+    Leave,
 }
 
 /// Why a group was not changed or created.
@@ -45,8 +47,12 @@ pub enum GroupEdit {
 pub enum GroupChangeError {
     #[error("you are not a member of this group")]
     NotMember,
+    #[error("you are only invited to this group, decline that on your phone")]
+    OnlyInvited,
     #[error("only administrators can change this in this group")]
     NotAllowed,
+    #[error("you are the only administrator, make somebody else one on your phone first")]
+    LastAdministrator,
     #[error("an administrator has ended this group")]
     Terminated,
     #[error("the group kept changing meanwhile, try again")]
@@ -91,7 +97,7 @@ impl GroupUpdate {
         self.master_key
     }
 
-    /// Whether our store has the group as it is now.
+    /// Whether our store has the group as it is now, or knows that we left it.
     pub fn is_stored(&self) -> bool {
         self.is_stored
     }
@@ -125,8 +131,13 @@ pub(super) trait GroupAccess {
     async fn fetch(&mut self) -> Result<groups_v2::Group, ServiceError>;
     async fn create(&mut self, group: proto::Group) -> Result<groups_v2::Group, ServiceError>;
     async fn change(&mut self, actions: Actions) -> Result<proto::GroupChange, ServiceError>;
-    /// Whether it worked.
+    /// Whether it worked. This clears the mark that we left the group.
     async fn store(&mut self, group: groups_v2::Group) -> bool;
+    /// Our copy stays. Whether it worked.
+    async fn mark_left(&mut self) -> bool;
+    async fn is_left(&mut self) -> bool;
+    /// Of our copy.
+    async fn revision(&mut self) -> Option<u32>;
 }
 
 pub(super) trait Messenger {
@@ -154,25 +165,41 @@ fn plan(
     own: &ServiceIds,
 ) -> Result<Option<Change>, GroupChangeError> {
     let Some(us) = group.members.iter().find(|m| m.aci == own.aci()) else {
-        return Err(GroupChangeError::NotMember);
+        let mut invited = group.members_pending_profile_key.iter();
+        return match edit {
+            GroupEdit::Leave if invited.any(|m| is_us(m.address, own)) => {
+                Err(GroupChangeError::OnlyInvited)
+            }
+            GroupEdit::Leave => Ok(None),
+            GroupEdit::Title(_) | GroupEdit::Timer(_) => Err(GroupChangeError::NotMember),
+        };
     };
     if group.terminated {
         return Err(GroupChangeError::Terminated);
     }
-    if is_in(edit, group) {
+    if is_in(edit, group, own) {
         return Ok(None);
     }
-    let needed = group.access_control.as_ref().map(|access| match edit {
+    match edit {
         // The timer is an attribute too: storage-service, `isModifyAttributesAllowed`.
-        GroupEdit::Title(_) | GroupEdit::Timer(_) => access.attributes,
-    });
-    let may = match needed {
-        Some(AccessRequired::Any | AccessRequired::Member) => true,
-        Some(AccessRequired::Administrator) => us.role == Role::Administrator,
-        Some(AccessRequired::Unknown | AccessRequired::Unsatisfiable) | None => false,
-    };
-    if !may {
-        return Err(GroupChangeError::NotAllowed);
+        GroupEdit::Title(_) | GroupEdit::Timer(_) => {
+            let may = match group.access_control.as_ref().map(|a| a.attributes) {
+                Some(AccessRequired::Any | AccessRequired::Member) => true,
+                Some(AccessRequired::Administrator) => us.role == Role::Administrator,
+                Some(AccessRequired::Unknown | AccessRequired::Unsatisfiable) | None => false,
+            };
+            if !may {
+                return Err(GroupChangeError::NotAllowed);
+            }
+        }
+        // Without an administrator among the members who stay, the server makes all of them one
+        // (storage-service, `applyEnsureSomeAdminsExist`). Invited people don't count for that.
+        GroupEdit::Leave => {
+            let others = || group.members.iter().filter(|m| m.aci != own.aci());
+            if others().count() > 0 && !others().any(|m| m.role == Role::Administrator) {
+                return Err(GroupChangeError::LastAdministrator);
+            }
+        }
     }
     Ok(Some(Change {
         version: group.version + 1,
@@ -180,21 +207,34 @@ fn plan(
     }))
 }
 
+fn is_us(id: ServiceId, own: &ServiceIds) -> bool {
+    id == own.aci() || id == own.pni()
+}
+
+fn is_member(group: &groups_v2::Group, own: &ServiceIds) -> bool {
+    group.members.iter().any(|m| m.aci == own.aci())
+}
+
 fn seconds(group: &groups_v2::Group) -> u32 {
     let timer = group.disappearing_messages_timer.as_ref();
     timer.map_or(0, |timer| timer.duration)
 }
 
-fn is_in(edit: &GroupEdit, group: &groups_v2::Group) -> bool {
+fn is_in(edit: &GroupEdit, group: &groups_v2::Group, own: &ServiceIds) -> bool {
     match edit {
         GroupEdit::Title(title) => group.title == *title,
         GroupEdit::Timer(timer) => seconds(group) == *timer,
+        GroupEdit::Leave => !is_member(group, own),
     }
 }
 
 /// The request for `change`, with that one action only. The group id stays empty, as the server
 /// fills it in and rejects a request that has one.
-fn actions(change: &Change, operations: &GroupOperations) -> Actions {
+fn actions(
+    change: &Change,
+    operations: &GroupOperations,
+    own: &ServiceIds,
+) -> Result<Actions, GroupDecodingError> {
     let mut actions = Actions {
         version: change.version,
         ..Default::default()
@@ -209,16 +249,21 @@ fn actions(change: &Change, operations: &GroupOperations) -> Actions {
                 operations.build_modify_disappearing_messages_timer_action(*timer, &mut rng());
             actions.modify_disappearing_message_timer = Some(action);
         }
+        GroupEdit::Leave => {
+            let action = operations.build_remove_member_action(own.aci())?;
+            actions.delete_members = vec![action];
+        }
     }
-    actions
+    Ok(actions)
 }
 
 /// `group` once the server has taken `change` for it.
-fn apply(mut group: groups_v2::Group, change: Change) -> groups_v2::Group {
+fn apply(mut group: groups_v2::Group, change: Change, own: &ServiceIds) -> groups_v2::Group {
     group.version = change.version;
     match change.edit {
         GroupEdit::Title(title) => group.title = title,
         GroupEdit::Timer(duration) => group.disappearing_messages_timer = Some(Timer { duration }),
+        GroupEdit::Leave => group.members.retain(|m| m.aci != own.aci()),
     }
     group
 }
@@ -232,7 +277,7 @@ fn others(groups: [&groups_v2::Group; 2], own: &ServiceIds) -> Vec<ServiceId> {
             let invited = group.members_pending_profile_key.iter().map(|m| m.address);
             members.chain(invited)
         })
-        .filter(|id| *id != own.aci() && *id != own.pni())
+        .filter(|id| !is_us(*id, own))
         .collect();
     others.sort();
     others.dedup();
@@ -278,11 +323,47 @@ async fn in_time<T>(
     }))
 }
 
+/// Also marks the group as left if that is what the server says.
 async fn fetch(access: &mut impl GroupAccess) -> Result<groups_v2::Group, GroupChangeError> {
-    in_time(access.fetch()).await.map_err(|error| match error {
-        ServiceError::Unauthorized => GroupChangeError::NotMember,
-        error => GroupChangeError::NotLoaded(error.into()),
-    })
+    match in_time(access.fetch()).await {
+        Ok(group) => Ok(group),
+        Err(ServiceError::NotInGroup) => {
+            access.mark_left().await;
+            Err(GroupChangeError::NotMember)
+        }
+        Err(error) => Err(GroupChangeError::NotLoaded(error.into())),
+    }
+}
+
+/// Fetches the group if our copy is older than `revision`.
+///
+/// A group marked as left is always fetched: only the server knows whether we are in it again.
+/// In the same way only its clear answer makes a group a left one. After any other error,
+/// everything stays as it is.
+pub(super) async fn catch_up(
+    access: &mut impl GroupAccess,
+    revision: u32,
+) -> Result<(), ServiceError> {
+    let was_left = access.is_left().await;
+    let ours = access.revision().await;
+    if !was_left && ours.is_some_and(|ours| ours >= revision) {
+        return Ok(());
+    }
+    match access.fetch().await {
+        Ok(group) => {
+            // We may have left while this answer was on its way.
+            if was_left || !access.is_left().await {
+                access.store(group).await;
+            }
+            Ok(())
+        }
+        Err(ServiceError::NotInGroup) => {
+            debug!("we are not in this group");
+            access.mark_left().await;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// `Ok(None)` if the group is that way already: then nothing was changed, and nobody has to be
@@ -294,16 +375,34 @@ pub(super) async fn change(
     own: &ServiceIds,
 ) -> Result<Option<GroupUpdate>, GroupChangeError> {
     let operations = operations(master_key);
+    let leaving = *edit == GroupEdit::Leave;
     for attempt in 1..=ATTEMPTS {
-        let before = fetch(access).await?;
-        let Some(change) = plan(&before, edit, own)? else {
-            debug!("nothing to change in the group");
-            access.store(before).await;
-            return Ok(None);
+        let before = match fetch(access).await {
+            // Another device has left, or somebody removed us.
+            Err(GroupChangeError::NotMember) if leaving => return Ok(None),
+            before => before?,
         };
-        let request = access.change(actions(&change, &operations));
-        let (after, signed) = match in_time(request).await {
-            Ok(signed) => (apply(before.clone(), change), Some(signed.encode_to_vec())),
+        let change = match plan(&before, edit, own) {
+            Ok(Some(change)) => change,
+            Ok(None) => {
+                debug!("nothing to change in the group");
+                keep(access, before, own).await;
+                return Ok(None);
+            }
+            Err(why) => {
+                if !is_member(&before, own) {
+                    access.mark_left().await;
+                }
+                return Err(why);
+            }
+        };
+        let request = actions(&change, &operations, own)
+            .map_err(|error| GroupChangeError::NotTaken(Box::new(error.into())))?;
+        let (after, signed) = match in_time(access.change(request)).await {
+            Ok(signed) => {
+                let after = apply(before.clone(), change, own);
+                (after, Some(signed.encode_to_vec()))
+            }
             Err(error) => match answer(error) {
                 Answer::Conflict => {
                     debug!(attempt, "the group has changed meanwhile");
@@ -312,11 +411,18 @@ pub(super) async fn change(
                 Answer::No(why) => return Err(why),
                 Answer::Lost => {
                     warn!("no answer to a group change, looking at the group");
-                    let now = fetch(access).await.map_err(|_| GroupChangeError::Unknown)?;
-                    if now.version < change.version {
-                        return Err(GroupChangeError::NotConfirmed);
-                    }
-                    if !is_in(edit, &now) {
+                    let now = match fetch(access).await {
+                        Ok(now) => now,
+                        // We are out, by this request or by somebody else's.
+                        Err(GroupChangeError::NotMember) if leaving => {
+                            apply(before.clone(), change, own)
+                        }
+                        Err(_) => return Err(GroupChangeError::Unknown),
+                    };
+                    if !is_in(edit, &now, own) {
+                        if leaving || now.version <= before.version {
+                            return Err(GroupChangeError::NotConfirmed);
+                        }
                         // Somebody else's, in place of ours or after it.
                         return Err(GroupChangeError::Unknown);
                     }
@@ -325,10 +431,19 @@ pub(super) async fn change(
             },
         };
         let recipients = others([&before, &after], own);
-        let update = taken(access, master_key, after, signed, recipients).await;
+        let update = taken(access, master_key, after, own, signed, recipients).await;
         return Ok(Some(update));
     }
     Err(GroupChangeError::Conflict)
+}
+
+/// Puts the group into our store, or marks our copy as left if we are not in it. Whether it
+/// worked.
+async fn keep(access: &mut impl GroupAccess, group: groups_v2::Group, own: &ServiceIds) -> bool {
+    match is_member(&group, own) {
+        true => access.store(group).await,
+        false => access.mark_left().await,
+    }
 }
 
 /// The group that `title` and our credential make, with only us in it. As Signal-Android creates
@@ -378,7 +493,7 @@ pub(super) async fn create(
             Answer::Conflict | Answer::Lost => {
                 warn!("no answer to a new group, looking for it");
                 in_time(access.fetch()).await.map_err(|error| match error {
-                    ServiceError::NotFoundError | ServiceError::Unauthorized => {
+                    ServiceError::NotFoundError | ServiceError::NotInGroup => {
                         GroupChangeError::NotConfirmed
                     }
                     _ => GroupChangeError::Unknown,
@@ -387,7 +502,7 @@ pub(super) async fn create(
         },
     };
     let recipients = others([&created, &created], own);
-    Ok(taken(access, master_key, created, None, recipients).await)
+    Ok(taken(access, master_key, created, own, None, recipients).await)
 }
 
 /// The server has the change. Whatever fails from here on doesn't undo it.
@@ -395,6 +510,7 @@ async fn taken(
     access: &mut impl GroupAccess,
     master_key: GroupMasterKeyBytes,
     group: groups_v2::Group,
+    own: &ServiceIds,
     signed: Option<Vec<u8>>,
     recipients: Vec<ServiceId>,
 ) -> GroupUpdate {
@@ -404,7 +520,7 @@ async fn taken(
         signed,
         expire_timer: Some(seconds(&group)).filter(|seconds| *seconds > 0),
         recipients,
-        is_stored: access.store(group).await,
+        is_stored: keep(access, group, own).await,
     }
 }
 

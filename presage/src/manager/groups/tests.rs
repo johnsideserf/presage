@@ -16,6 +16,8 @@ use AccessRequired::{Administrator, Any, Member as Members, Unknown, Unsatisfiab
 
 use super::*;
 
+mod leaving;
+
 const MASTER_KEY: GroupMasterKeyBytes = [7; 32];
 const DAY: u64 = 24 * 60 * 60;
 
@@ -59,7 +61,7 @@ fn group(role: Role, attributes: AccessRequired) -> groups_v2::Group {
             member_label: Members,
         }),
         version: 5,
-        members: vec![member(us().aci(), role), member(bob(), Role::Default)],
+        members: vec![member(us().aci(), role), member(bob(), Role::Administrator)],
         members_pending_profile_key: vec![PendingMember {
             address: invited().into(),
             role: Role::Default,
@@ -73,6 +75,12 @@ fn group(role: Role, attributes: AccessRequired) -> groups_v2::Group {
         members_banned: vec![],
         terminated: false,
     }
+}
+
+/// `group` once somebody removed us.
+fn without_us(mut group: groups_v2::Group) -> groups_v2::Group {
+    group.members.retain(|m| m.aci != us().aci());
+    group
 }
 
 fn title(title: &str) -> GroupEdit {
@@ -95,6 +103,8 @@ enum Reply {
     LoseToOther,
     /// Somebody else is quicker.
     After(fn(&mut groups_v2::Group)),
+    /// The same, and the request doesn't arrive.
+    LoseAfter(fn(&mut groups_v2::Group)),
     Status(u16),
 }
 
@@ -124,7 +134,11 @@ struct Server {
     fetches: usize,
     changes: Vec<Actions>,
     created: Vec<proto::Group>,
+    /// Our store: what was saved in it, and whether it has the mark now.
     stored: Vec<groups_v2::Group>,
+    left: bool,
+    /// We leave while the next fetch is on its way.
+    leaves_meanwhile: bool,
     told: Vec<(Vec<ServiceId>, DataMessage)>,
     untold: Untold,
 }
@@ -175,6 +189,30 @@ fn read(actions: &Actions) -> (Option<String>, Option<u32>) {
     (title.map(|_| decrypted.title), timer.and(duration))
 }
 
+/// Whom `actions` removes.
+fn removed(actions: &Actions, group: &groups_v2::Group) -> Vec<Aci> {
+    let ids = actions.delete_members.iter().map(|a| &a.deleted_user_id);
+    let who = |id: &Vec<u8>| {
+        let mut members = group.members.iter().map(|m| m.aci);
+        let found = members.find(|aci| {
+            let action = operations(MASTER_KEY).build_remove_member_action(*aci);
+            action.unwrap().deleted_user_id == *id
+        });
+        found.expect("a member")
+    };
+    ids.map(who).collect()
+}
+
+/// storage-service, `applyEnsureSomeAdminsExist`
+fn ensure_some_admins_exist(group: &mut groups_v2::Group) {
+    let members = &mut group.members;
+    if !members.iter().any(|m| m.role == Role::Administrator) {
+        members
+            .iter_mut()
+            .for_each(|m| m.role = Role::Administrator);
+    }
+}
+
 fn signed(actions: Actions) -> proto::GroupChange {
     proto::GroupChange {
         actions: actions.encode_to_vec(),
@@ -190,7 +228,15 @@ impl GroupAccess for Server {
         if let Some((_, code)) = failed.find(|(at, _)| *at == self.fetches) {
             return Err(status(*code));
         }
-        self.group.clone().ok_or(status(404))
+        let Some(group) = self.group.clone() else {
+            return Err(status(404));
+        };
+        self.left |= std::mem::take(&mut self.leaves_meanwhile);
+        let invited = &mut group.members_pending_profile_key.iter();
+        if !is_member(&group, &us()) && !invited.any(|m| is_us(m.address, &us())) {
+            return Err(ServiceError::NotInGroup);
+        }
+        Ok(group)
     }
 
     async fn create(&mut self, group: proto::Group) -> Result<groups_v2::Group, ServiceError> {
@@ -221,14 +267,20 @@ impl GroupAccess for Server {
                 return Err(lost());
             }
             Reply::Status(code) => return Err(status(*code)),
-            Reply::After(other) => {
+            Reply::After(other) | Reply::LoseAfter(other) => {
                 other(group);
                 group.version += 1;
             }
             Reply::Take | Reply::TakeSilently => {}
         }
+        if let Reply::LoseAfter(_) = reply {
+            return Err(lost());
+        }
         if actions.version != group.version + 1 {
             return Err(status(409));
+        }
+        if group.terminated {
+            return Err(status(423));
         }
         let (title, timer) = read(&actions);
         group.version += 1;
@@ -236,6 +288,10 @@ impl GroupAccess for Server {
         if let Some(duration) = timer {
             group.disappearing_messages_timer = Some(Timer { duration });
         }
+        for aci in removed(&actions, group) {
+            group.members.retain(|m| m.aci != aci);
+        }
+        ensure_some_admins_exist(group);
         match reply {
             Reply::TakeSilently => Err(lost()),
             _ => Ok(signed(actions)),
@@ -244,7 +300,21 @@ impl GroupAccess for Server {
 
     async fn store(&mut self, group: groups_v2::Group) -> bool {
         self.stored.push(group);
+        self.left = false;
         true
+    }
+
+    async fn mark_left(&mut self) -> bool {
+        self.left = true;
+        true
+    }
+
+    async fn is_left(&mut self) -> bool {
+        self.left
+    }
+
+    async fn revision(&mut self) -> Option<u32> {
+        self.stored.last().map(|group| group.version)
     }
 }
 
@@ -349,12 +419,13 @@ fn a_request_has_only_the_action_that_was_asked_for() {
         (GroupEdit::Timer(0), (None, Some(0))),
     ] {
         let change = Change { version: 6, edit };
-        let mut actions = actions(&change, &operations(MASTER_KEY));
+        let mut actions = actions(&change, &operations(MASTER_KEY), &us()).unwrap();
         assert_eq!(read(&actions), values);
         assert!(actions.group_id.is_empty());
         match change.edit {
             GroupEdit::Title(_) => actions.modify_title = None,
             GroupEdit::Timer(_) => actions.modify_disappearing_message_timer = None,
+            GroupEdit::Leave => unreachable!(),
         }
         // Also no access setting.
         let rest = Actions {
@@ -532,17 +603,24 @@ async fn a_refusal_is_final() {
 
 #[tokio::test]
 async fn nothing_is_sent_without_the_group_from_the_server() {
-    for code in [500, 404, 403] {
-        let mut server = Server::with(group(Role::Default, Members));
-        server.failed_fetches.push((1, code));
-        let error = server.run(title("Team")).await.unwrap_err();
-        match code {
-            403 => assert!(matches!(error, GroupChangeError::NotMember)),
-            _ => assert!(matches!(error, GroupChangeError::NotLoaded(_))),
+    for edit in [title("Team"), GroupEdit::Leave] {
+        // 403: from what stands in front of the group server.
+        for code in [401, 403, 404, 429, 500, 503] {
+            let mut server = Server::with(group(Role::Default, Members));
+            server.failed_fetches.push((1, code));
+            let error = server.run(edit.clone()).await.unwrap_err();
+            assert!(matches!(error, GroupChangeError::NotLoaded(_)), "{code}");
+            assert!(server.changes.is_empty());
+            assert!(!server.left, "{code}: we may be in it");
+            server.assert_nothing_happened_here();
         }
-        assert!(server.changes.is_empty());
-        server.assert_nothing_happened_here();
     }
+
+    let mut server = Server::with(without_us(group(Role::Default, Members)));
+    let error = server.run(title("Team")).await.unwrap_err();
+    assert!(matches!(error, GroupChangeError::NotMember));
+    assert!(server.changes.is_empty() && server.left);
+    server.assert_nothing_happened_here();
 }
 
 /// Our credential, and the server that gave it out.
@@ -645,7 +723,7 @@ async fn our_other_devices_are_told_of_a_new_group() {
 
 #[tokio::test]
 async fn a_group_that_was_not_created_is_not_stored() {
-    for (code, unknown) in [(None, false), (Some(503), true), (Some(403), false)] {
+    for (code, unknown) in [(None, false), (Some(503), true), (Some(403), true)] {
         let mut server = Server::default().reply([Reply::Lose]);
         server.failed_fetches.extend(code.map(|code| (1, code)));
         let error = create_on(&mut server).await.unwrap_err();

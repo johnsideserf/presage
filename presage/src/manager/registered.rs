@@ -1761,8 +1761,8 @@ impl<S: Store> Manager<S, Registered> {
         let own = &self.state.data.service_ids;
         // Nobody else has this key, and it can't be changed later.
         let master_key: GroupMasterKeyBytes = rng().random();
-        let mut access = self.group_access(master_key).await?;
-        let server_public_params = access.groups_manager.server_public_params().clone();
+        let mut groups_manager = self.groups_manager_in_time().await?;
+        let server_public_params = groups_manager.server_public_params().clone();
         let credential = async {
             let mut websocket = self.identified_websocket(SocketPurpose::Requests).await?;
             let (aci, key) = (own.aci(), self.state.profile_key());
@@ -1779,6 +1779,11 @@ impl<S: Store> Manager<S, Registered> {
         let credential = tokio::time::timeout(groups::REQUEST_TIMEOUT, credential).await??;
         let group = groups::new_group(master_key, title, &credential, &server_public_params)
             .map_err(ServiceError::from)?;
+        let mut access = LiveGroup {
+            store: &self.store,
+            groups_manager: &mut groups_manager,
+            master_key,
+        };
         Ok(groups::create(&mut access, master_key, group, own).await?)
     }
 
@@ -1786,13 +1791,20 @@ impl<S: Store> Manager<S, Registered> {
     ///
     /// Returns `None` if the group is that way already. Otherwise pass the update on to
     /// [`Self::announce_group_update`]: until then only the server knows of it.
+    ///
+    /// A group that we are not in any more is [marked as left](ContentsStore::mark_group_left),
+    /// whoever ended that.
     pub async fn change_group(
         &self,
         master_key: GroupMasterKeyBytes,
         edit: GroupEdit,
     ) -> Result<Option<GroupUpdate>, Error<S::Error>> {
         let own = &self.state.data.service_ids;
-        let mut access = self.group_access(master_key).await?;
+        let mut access = LiveGroup {
+            store: &self.store,
+            groups_manager: &mut self.groups_manager_in_time().await?,
+            master_key,
+        };
         Ok(groups::change(&mut access, master_key, &edit, own).await?)
     }
 
@@ -1802,17 +1814,12 @@ impl<S: Store> Manager<S, Registered> {
         groups::announce(self, update).await
     }
 
-    async fn group_access(
+    async fn groups_manager_in_time(
         &self,
-        master_key: GroupMasterKeyBytes,
-    ) -> Result<LiveGroup<'_, S>, Error<S::Error>> {
+    ) -> Result<GroupsManager<InMemoryCredentialsCache>, Error<S::Error>> {
         // It may have to connect.
         let groups_manager = Box::pin(self.groups_manager());
-        Ok(LiveGroup {
-            store: &self.store,
-            groups_manager: tokio::time::timeout(groups::REQUEST_TIMEOUT, groups_manager).await??,
-            master_key,
-        })
+        tokio::time::timeout(groups::REQUEST_TIMEOUT, groups_manager).await?
     }
 
     async fn send_group_update(
@@ -2880,28 +2887,18 @@ async fn save_unknown_group<S: Store>(
     if store.group(master_key).await?.is_some() || store.is_group_left(master_key).await? {
         return Ok(());
     }
-    match groups_manager
-        .fetch_encrypted_group(&mut rand::rng(), master_key_bytes)
-        .await
-    {
-        Ok(encrypted_group) => {
-            let group = decrypt_group(master_key_bytes, encrypted_group)?;
-            store.save_group(master_key, group).await?;
-        }
-        // The group server refuses groups the account has left or was only invited to.
-        Err(libsignal_service::prelude::ServiceError::Unauthorized) => {
-            debug!("not a member of a group listed in the storage service");
-            store.mark_group_left(master_key).await?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
+    let mut access = LiveGroup {
+        store,
+        groups_manager,
+        master_key,
+    };
+    Ok(groups::catch_up(&mut access, 0).await?)
 }
 
 /// A group on the group server, and in our store.
 struct LiveGroup<'a, S> {
     store: &'a S,
-    groups_manager: GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &'a mut GroupsManager<InMemoryCredentialsCache>,
     master_key: GroupMasterKeyBytes,
 }
 
@@ -2949,6 +2946,26 @@ impl<S: Store> GroupAccess for LiveGroup<'_, S> {
             }
         }
     }
+
+    async fn mark_left(&mut self) -> bool {
+        let marked = self.store.mark_group_left(self.master_key).await;
+        marked
+            .inspect_err(|error| error!(%error, "failed to mark a group as left"))
+            .is_ok()
+    }
+
+    async fn is_left(&mut self) -> bool {
+        let left = self.store.is_group_left(self.master_key).await;
+        left.unwrap_or_default()
+    }
+
+    async fn revision(&mut self) -> Option<u32> {
+        let stored = self.store.group(self.master_key).await;
+        stored
+            .inspect_err(|error| warn!(%error, "failed to read a group"))
+            .ok()?
+            .map(|group| group.revision)
+    }
 }
 
 impl<S: Store> Messenger for Manager<S, Registered> {
@@ -2972,37 +2989,16 @@ async fn upsert_group<S: Store>(
     master_key_bytes: &[u8],
     revision: &u32,
 ) -> Result<Option<Group>, Error<S::Error>> {
-    let upsert_group = match store.group(master_key_bytes.try_into()?).await {
-        Ok(Some(group)) => {
-            debug!(group_name =% group.title, "loaded group from local db");
-            group.revision < *revision
-        }
-        Ok(None) => true,
-        Err(error) => {
-            warn!(%error, "failed to retrieve group from local db");
-            true
-        }
+    let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
+    let mut access = LiveGroup {
+        store,
+        groups_manager,
+        master_key,
     };
-
-    if upsert_group {
-        debug!("fetching and saving group");
-        match groups_manager
-            .fetch_encrypted_group(&mut rand::rng(), master_key_bytes)
-            .await
-        {
-            Ok(encrypted_group) => {
-                let group = decrypt_group(master_key_bytes, encrypted_group)?;
-                if let Err(error) = store.save_group(master_key_bytes.try_into()?, group).await {
-                    error!(%error, "failed to save group");
-                }
-            }
-            Err(error) => {
-                warn!(%error, "failed to fetch encrypted group")
-            }
-        }
+    if let Err(error) = groups::catch_up(&mut access, *revision).await {
+        warn!(%error, "failed to fetch group");
     }
-
-    Ok(store.group(master_key_bytes.try_into()?).await?)
+    Ok(store.group(master_key).await?)
 }
 
 /// Download and decrypt a sticker manifest
