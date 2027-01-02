@@ -63,6 +63,8 @@ pub enum Error<S: std::error::Error> {
     AttachmentUploadError(#[from] libsignal_service::sender::AttachmentUploadError),
     #[error("unknown group")]
     UnknownGroup,
+    #[error("group not changed: {0}")]
+    GroupChange(#[from] crate::manager::GroupChangeError),
     #[error("unknown recipient")]
     UnknownRecipient,
     #[error("timeout: {0}")]

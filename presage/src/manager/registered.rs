@@ -18,7 +18,7 @@ use libsignal_service::{
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
     envelope::Envelope,
-    groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
+    groups_v2::{self, decrypt_group, GroupsManager, InMemoryCredentialsCache},
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, ServiceError, Uuid},
     profile_cipher::ProfileCipher,
@@ -57,13 +57,14 @@ use libsignal_service::{
 use libsignal_service::{
     libsignal_account_keys::AccountEntropyPool, proto::addressable_message::Author,
 };
-use rand::rng;
+use rand::{rng, Rng};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
+use super::groups::{self, GroupAccess, GroupEdit, GroupUpdate, Messenger, Untold};
 use crate::model::contacts::{Contact, INITIAL_EXPIRE_TIMER_VERSION};
 use crate::model::previews;
 use crate::model::settings::Settings;
@@ -1752,6 +1753,101 @@ impl<S: Store> Manager<S, Registered> {
         Ok(upload.await)
     }
 
+    /// Creates a group with only us in it, as its administrator.
+    ///
+    /// Our other devices don't know of it before [`Self::announce_group_update`]. They would also
+    /// find it in the storage service, which we don't write to.
+    pub async fn create_group(&self, title: &str) -> Result<GroupUpdate, Error<S::Error>> {
+        let own = &self.state.data.service_ids;
+        // Nobody else has this key, and it can't be changed later.
+        let master_key: GroupMasterKeyBytes = rng().random();
+        let mut access = self.group_access(master_key).await?;
+        let server_public_params = access.groups_manager.server_public_params().clone();
+        let credential = async {
+            let mut websocket = self.identified_websocket(SocketPurpose::Requests).await?;
+            let (aci, key) = (own.aci(), self.state.profile_key());
+            let credential = websocket
+                .retrieve_expiring_profile_key_credential(
+                    &mut rng(),
+                    aci,
+                    key,
+                    &server_public_params,
+                )
+                .await?;
+            Ok::<_, Error<S::Error>>(credential)
+        };
+        let credential = tokio::time::timeout(groups::REQUEST_TIMEOUT, credential).await??;
+        let group = groups::new_group(master_key, title, &credential, &server_public_params)
+            .map_err(ServiceError::from)?;
+        Ok(groups::create(&mut access, master_key, group, own).await?)
+    }
+
+    /// Makes one change to a group, on top of what the group server has right now.
+    ///
+    /// Returns `None` if the group is that way already. Otherwise pass the update on to
+    /// [`Self::announce_group_update`]: until then only the server knows of it.
+    pub async fn change_group(
+        &self,
+        master_key: GroupMasterKeyBytes,
+        edit: GroupEdit,
+    ) -> Result<Option<GroupUpdate>, Error<S::Error>> {
+        let own = &self.state.data.service_ids;
+        let mut access = self.group_access(master_key).await?;
+        Ok(groups::change(&mut access, master_key, &edit, own).await?)
+    }
+
+    /// Tells the other members and our own devices of a change that was made. That it was made
+    /// holds whatever this returns.
+    pub async fn announce_group_update(&mut self, update: GroupUpdate) -> Untold {
+        groups::announce(self, update).await
+    }
+
+    async fn group_access(
+        &self,
+        master_key: GroupMasterKeyBytes,
+    ) -> Result<LiveGroup<'_, S>, Error<S::Error>> {
+        // It may have to connect.
+        let groups_manager = Box::pin(self.groups_manager());
+        Ok(LiveGroup {
+            store: &self.store,
+            groups_manager: tokio::time::timeout(groups::REQUEST_TIMEOUT, groups_manager).await??,
+            master_key,
+        })
+    }
+
+    async fn send_group_update(
+        &mut self,
+        to: &[ServiceId],
+        message: DataMessage,
+    ) -> Result<Untold, Error<S::Error>> {
+        let timestamp = Utc::now().timestamp_millis() as u64;
+        let mut content_body: ContentBody = message.into();
+        ensure_data_message_timestamp(&mut content_body, timestamp);
+        let mut sender = self.new_message_sender().await?;
+        let certificate = self.sender_certificate().await?;
+        let mut recipients = Vec::new();
+        for member in to {
+            let access = self.unidentified_access(member, &certificate).await?;
+            recipients.push((*member, access, false));
+        }
+        let (results, devices) = sender
+            .send_message_to_group_and_devices(&recipients, content_body, timestamp, false)
+            .await;
+        let missed = |result: &&SendMessageResult| match result {
+            // Not with Signal any more.
+            Ok(_) | Err(MessageSenderError::NotFound { .. }) => false,
+            // The error can name the member.
+            Err(_) => {
+                warn!("a member was not told of a group change");
+                true
+            }
+        };
+        Ok(Untold {
+            members: results.iter().filter(missed).count(),
+            devices: devices.is_err(),
+        })
+    }
+
     /// Sends one message in a group (v2). The `master_key_bytes` is required to have 32 elements.
     ///
     /// This method will automatically update the [DataMessage::expire_timer] if it is set to
@@ -2800,6 +2896,74 @@ async fn save_unknown_group<S: Store>(
         Err(error) => return Err(error.into()),
     }
     Ok(())
+}
+
+/// A group on the group server, and in our store.
+struct LiveGroup<'a, S> {
+    store: &'a S,
+    groups_manager: GroupsManager<InMemoryCredentialsCache>,
+    master_key: GroupMasterKeyBytes,
+}
+
+impl<S: Store> GroupAccess for LiveGroup<'_, S> {
+    async fn fetch(&mut self) -> Result<groups_v2::Group, ServiceError> {
+        let group = self
+            .groups_manager
+            .fetch_encrypted_group(&mut rng(), &self.master_key)
+            .await?;
+        decrypt_group(&self.master_key, group)
+    }
+
+    async fn create(
+        &mut self,
+        group: libsignal_service::proto::Group,
+    ) -> Result<groups_v2::Group, ServiceError> {
+        let response = self
+            .groups_manager
+            .create_group(&mut rng(), &self.master_key, group)
+            .await?;
+        let group = response.group.ok_or(ServiceError::GroupsV2Error)?;
+        decrypt_group(&self.master_key, group)
+    }
+
+    async fn change(
+        &mut self,
+        actions: libsignal_service::proto::group_change::Actions,
+    ) -> Result<libsignal_service::proto::GroupChange, ServiceError> {
+        self.groups_manager
+            .modify_group(&mut rng(), &self.master_key, actions)
+            .await
+    }
+
+    async fn store(&mut self, group: groups_v2::Group) -> bool {
+        // The receiving side may have stored a later change in the meantime.
+        let stored = self.store.group(self.master_key).await;
+        if matches!(stored, Ok(Some(stored)) if stored.revision > group.version) {
+            return true;
+        }
+        match self.store.save_group(self.master_key, group).await {
+            Ok(()) => true,
+            Err(error) => {
+                error!(%error, "failed to save a changed group");
+                false
+            }
+        }
+    }
+}
+
+impl<S: Store> Messenger for Manager<S, Registered> {
+    async fn tell(&mut self, to: Vec<ServiceId>, message: DataMessage) -> Untold {
+        match self.send_group_update(&to, message).await {
+            Ok(untold) => untold,
+            Err(_) => {
+                warn!("nobody was told of a group change");
+                Untold {
+                    members: to.len(),
+                    devices: true,
+                }
+            }
+        }
+    }
 }
 
 async fn upsert_group<S: Store>(

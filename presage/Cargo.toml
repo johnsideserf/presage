@@ -12,7 +12,7 @@ default = []
 cdsi = ["libsignal-service/cdsi"]
 
 [dependencies]
-libsignal-service = { git = "https://github.com/johnsideserf/libsignal-service-rs", rev = "46e85a0d5e780fc98c37e010b7d004b22fbc73e2", default-features = false, features = [
+libsignal-service = { git = "https://github.com/johnsideserf/libsignal-service-rs", rev = "437e5daf5a62f56ef9079a552811f3e47a25a92e", default-features = false, features = [
     "phonenumber",
 ] }
 
@@ -44,7 +44,7 @@ percent-encoding = "2"
 quickcheck = "1.0.3"
 quickcheck_async = "0.1"
 presage-store-sqlite = { path = "../presage-store-sqlite" }
-tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros", "test-util"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
